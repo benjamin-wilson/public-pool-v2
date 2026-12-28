@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a native archive, Linux image, or optional 64-bit Wine runner on private regtest."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -155,7 +155,9 @@ path={json.dumps(path)}
                 print('PASS standalone binary, dashboard, connection limit, 50 exadiff, target-one P2WSH block and SQLite')
         if not args.image and not args.wine:
             import sqlite3
-            with sqlite3.connect(path) as db:
+            # A sqlite3 connection context ends a transaction but keeps the
+            # file open. Windows needs the handle closed before temp cleanup.
+            with closing(sqlite3.connect(path)) as db:
                 assert db.execute('SELECT COUNT(*) FROM accepted').fetchone()[0]==0
                 assert db.execute('SELECT COUNT(*) FROM blocks').fetchone()[0]==1
                 assert db.execute('SELECT COUNT(*) FROM records').fetchone()[0]==1
