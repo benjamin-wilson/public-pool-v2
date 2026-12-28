@@ -1,0 +1,227 @@
+namespace public_pool
+
+// This also bounds the amount of work in a single socket's fanout pass.
+const SV2_CHANNELS_PER_SOCKET: u64 = 32
+
+@derive(std.Json)
+struct Sv2Counts {
+    sockets: u64 = 0
+    standard: u64 = 0
+    extended: u64 = 0
+    handshakes: u64 = 0
+    setup_errors: u64 = 0
+    protocol_errors: u64 = 0
+    channel_errors: u64 = 0
+    opened: u64 = 0
+    accepted: u64 = 0
+    rejected: u64 = 0
+    stale: u64 = 0
+    rejections: Rejections = Rejections {}
+    invalid_shares: InvalidShares = InvalidShares {}
+    timed_out: u64 = 0
+    jobs: u64 = 0
+    last_sent: u64 = 0
+    last_us: u64 = 0
+}
+
+fn Sv2Counts.add(mut total: Sv2Counts, other: Sv2Counts) {
+    total.sockets += other.sockets
+    total.standard += other.standard
+    total.extended += other.extended
+    total.handshakes += other.handshakes
+    total.setup_errors += other.setup_errors
+    total.protocol_errors += other.protocol_errors
+    total.channel_errors += other.channel_errors
+    total.opened += other.opened
+    total.accepted += other.accepted
+    total.rejected += other.rejected
+    total.stale += other.stale
+    total.rejections.add(other.rejections)
+    total.invalid_shares.add(other.invalid_shares)
+    total.timed_out += other.timed_out
+    total.jobs += other.jobs
+}
+
+struct Sv2Peer {
+    link: Sv2Link
+    last_rx: u64
+    rate_window: u64 = 0
+    messages: u64 = 0
+    opens: u64 = 0
+    updates: u64 = 0
+    setup: bool = false
+    flags: u32 = 0
+    fixed: bool = false
+    agent: str = ""
+    channels: Map<u32,Sv2Channel> = Map.new<u32,Sv2Channel>()
+    next_channel: u32 = 1
+}
+
+fn sv2_rolling(book: Book) -> bool {
+    !book.works.is_empty() && (book.works[book.works.len()-1].required_bits & SV2_ROLL_MASK) == 0
+}
+
+fn Sv2Peer.setup_error(mut p: Sv2Peer, flags: u32, code: str, mut stats: Sv2Counts) -> bool needs { Native } {
+    stats.setup_errors += 1
+    p.link.io.closing = true
+    p.link.problem(0x02,flags,0,code)
+}
+
+fn Sv2Peer.negotiate(mut p: Sv2Peer, mut b: Sv2Body, book: Book, mut stats: Sv2Counts) -> bool
+        needs { Native } fails { Malformed } {
+    let protocol = b.byte()?
+    let min = b.short()?
+    let max = b.short()?
+    let flags = b.word()?
+    let host = b.text()?
+    let _ = b.short()?
+    let vendor = b.text()?
+    let hardware = b.text()?
+    let firmware = b.text()?
+    let _ = b.text()? // Device ID is private and never retained.
+    b.done()?
+    if protocol != 0 { return p.setup_error(0,"unsupported-protocol",mut stats) }
+    if min > 2 || max < 2 { return p.setup_error(0,"protocol-version-mismatch",mut stats) }
+    for i in 0..host.len() {
+        if host.byte(i) >= 127 { return p.setup_error(0,"invalid-endpoint",mut stats) }
+    }
+    let rolling = sv2_rolling(book)
+    let allowed = SV2_REQUIRE_STANDARD | (if rolling { SV2_REQUIRE_ROLLING } else { 0 })
+    let unsupported = flags & (0xffffffff ^ allowed)
+    if unsupported != 0 { return p.setup_error(unsupported,"unsupported-feature-flags",mut stats) }
+    p.fixed = !rolling
+    p.flags = flags
+    p.agent = vendor
+    for label in [hardware,firmware] {
+        if label != "" && p.agent.len()+1+label.len() <= 256 {
+            if !p.agent.is_empty() { p.agent.push(" ") }
+            p.agent.push(label)
+        }
+    }
+    p.setup = true
+    let result = std.bytes.Bytes.new()
+    result.push_u16_le(2)
+    result.push_u32_le(if p.fixed { 1 } else { 0 })
+    p.link.send(1,false,result)
+}
+
+fn Sv2Peer.channel_error(mut p: Sv2Peer, request: u32, code: str, mut stats: Sv2Counts) -> bool needs { Native } {
+    stats.channel_errors += 1
+    p.link.problem(0x12,request,0,code)
+}
+
+fn Sv2Peer.open_channel(mut p: Sv2Peer, mut b: Sv2Body, extended: bool, cfg: Config, hub: Hub,
+        mut book: Book, mut stats: Sv2Counts, now: u64, wall: u64) -> bool needs { Native } fails { Malformed } {
+    let request = b.word()?
+    let login = b.text()?
+    let nominal = b.word()?
+    let maximum = b.target()?
+    let extra = if extended { b.short()? } else { 0u16 }
+    b.done()?
+    if extended && (p.flags & SV2_REQUIRE_STANDARD) != 0 {
+        return p.channel_error(request,"standard-jobs-required",mut stats)
+    }
+    if extra > 8 { return p.channel_error(request,"min-extranonce-size-too-large",mut stats) }
+    if !hub.online.load(.Acquire) || book.works.is_empty() || hub.events.len() >= EVENT_WATERMARK {
+        return p.channel_error(request,"unavailable",mut stats)
+    }
+    if !p.fixed && !sv2_rolling(book) {
+        return p.channel_error(request,"version-rolling-unavailable",mut stats)
+    }
+    if p.channels.len() >= SV2_CHANNELS_PER_SOCKET || p.next_channel >= 0x80000000 {
+        return p.channel_error(request,"channel-limit",mut stats)
+    }
+    let .Ok(floor) = try sv2_floor(maximum,cfg.minimum) else {
+        return p.channel_error(request,"max-target-out-of-range",mut stats)
+    }
+    let .Ok(units) = try sv2_nominal(nominal,cfg.initial,floor,cfg.share_seconds) else {
+        return p.channel_error(request,"invalid-nominal-hashrate",mut stats)
+    }
+    let s = new_session(cfg,hub.run_id,0,false)
+    let why = AuthIssue.Login
+    if s.bind_login(move login,cfg,mut book,mut why) != "" {
+        return p.channel_error(request,"unknown-user",mut stats)
+    }
+    // Reserve independently of TCP admission. Each open channel is a live
+    // miner with its own storage events, duplicate set and difficulty.
+    let prior = hub.sv2_channels.fetch_add(1,.Relaxed)
+    let committed = false
+    defer {
+        if !committed { let _ = hub.sv2_channels.fetch_sub(1,.Relaxed) }
+    }
+    if prior >= cfg.sv2_limit || prior + hub.active.load(.Relaxed) >= 1000000 {
+        return p.channel_error(request,"channel-limit",mut stats)
+    }
+    let serial = hub.extranonce.fetch_add(1,.Relaxed)
+    if serial >= 4294967296 { return p.channel_error(request,"extranonce-exhausted",mut stats) }
+    s.extra1 = ((hub.run_id & 0xffffffff) + serial).to_u32()
+    let prefix = if extended { "sv2e" } else { "sv2s" }
+    s.session_id = "$prefix-${hub.run_id}-${hex32(s.extra1)}"
+    s.agent = p.agent.clone()
+    s.units = units
+    s.subscribed = true
+    let id = p.next_channel
+    p.next_channel += 1
+    let c = Sv2Channel { id, extended, session: s, floor }
+    if !c.open_reply(mut p.link,request) || !c.job(mut p.link,book,cfg,!p.fixed,true,now) { return false }
+    c.session.connect_miner(hub,now,wall)
+    p.channels.insert(id,move c)
+    committed = true
+    stats.opened += 1
+    stats.jobs += 1
+    if extended { stats.extended += 1 } else { stats.standard += 1 }
+    true
+}
+
+fn Sv2Channel.disconnect(c: Sv2Channel, hub: Hub, mut stats: Sv2Counts) {
+    emit(hub,.Disconnect(c.session.session_id.clone()))
+    let _ = hub.sv2_channels.fetch_sub(1,.Relaxed)
+    if c.extended { stats.extended -= 1 } else { stats.standard -= 1 }
+}
+
+fn Sv2Peer.close_channel(mut p: Sv2Peer, mut b: Sv2Body, hub: Hub, mut stats: Sv2Counts) -> bool
+        fails { Malformed } {
+    let id = b.word()? & 0x7fffffff
+    let _ = b.text()?
+    b.done()?
+    if p.channels.remove(id) is .Some(c) { c.disconnect(hub,mut stats) }
+    true
+}
+
+fn Sv2Peer.update_channel(mut p: Sv2Peer, mut b: Sv2Body, cfg: Config, hub: Hub, book: Book,
+        mut stats: Sv2Counts, now: u64) -> bool needs { Native } fails { Malformed } {
+    let id = b.word()?
+    let rate = b.word()?
+    let maximum = b.target()?
+    b.done()?
+    let .Some(index) = p.channels.index_of_opt(id) else {
+        stats.channel_errors += 1
+        return p.link.problem(0x17,id,0,"invalid-channel-id")
+    }
+    let .Ok(floor) = try sv2_floor(maximum,cfg.minimum) else {
+        stats.channel_errors += 1
+        return p.link.problem(0x17,id,0,"max-target-out-of-range")
+    }
+    let .Ok(units) = try sv2_nominal(rate,cfg.initial,floor,cfg.share_seconds) else {
+        stats.channel_errors += 1
+        return p.link.problem(0x17,id,0,"invalid-nominal-hashrate")
+    }
+    let rolling = !p.fixed && sv2_rolling(book)
+    sv2_update(mut p.channels,mut p.link,index,floor,units,book,cfg,hub,now,rolling,mut stats)
+}
+
+priv fn sv2_update(mut channels: Map<u32,Sv2Channel>, mut link: Sv2Link, index: u64,
+        floor: str, units: str, book: Book, cfg: Config, hub: Hub, now: u64, rolling: bool,
+        mut stats: Sv2Counts) -> bool needs { Native } {
+    let ok = false
+    channels.with_value_mut(index) { mut c =>
+        let previous = c.session.units.clone()
+        c.floor = floor.clone()
+        c.session.units = units.clone()
+        c.session.submits = 0
+        c.session.interval_ns = now
+        ok = c.retarget(mut link,book,cfg,hub,now,rolling,previous)
+        if ok && c.session.units != previous { stats.jobs += 1 }
+    }
+    ok
+}

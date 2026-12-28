@@ -1,0 +1,120 @@
+namespace public_pool
+
+fn sample_share(at: u64, n: u64) -> Share {
+    let miner = Miner { address: "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", worker: "unit", session: "99-00000001",
+        extra1: "00000001", agent: "test", started: at, tls: false }
+    Share { miner, at_us: at*1000000, job: "1", template_id: "99-1", credited: std.json.Number { text: "2000000" }, actual: 70.0,
+        hash: "$n", nonce: "00000000", extra2: "0000000000000000", version: "20000000",
+        ntime: "00000000", candidate: false }
+}
+
+test "SQLite aggregates, optional raw history, records and retention" {
+    provide { Native } {
+        let cfg = Config { database: ":memory:" }
+        let db = open_writer(cfg)?
+        defer Native.db_close(db)
+        let batch = Batch {}
+        batch.add(cfg, sample_share(60,1))?
+        batch.add(cfg, sample_share(100,2))?
+        batch.add(cfg, sample_share(121,3))?
+        batch.save(cfg,db)?
+        assert scalar(db,"SELECT count(*) FROM history",.None)? == "5"
+        assert scalar(db,"SELECT credits FROM history WHERE span=600",.None)? == "6000000"
+        assert scalar(db,"SELECT count(*) FROM accepted",.None)? == "0"
+        let raw = Config { raw_days: 14 }
+        let next = Batch {}
+        next.add(raw, sample_share(61,4))?
+        next.save(raw,db)?
+        assert scalar(db,"SELECT count(*) FROM accepted",.None)? == "1"
+        assert scalar(db,"SELECT shares FROM history WHERE span=600",.None)? == "4"
+        expire(raw, db, 400*86400)?
+        assert scalar(db,"SELECT count(*) FROM history",.None)? == "1"
+        assert scalar(db,"SELECT count(*) FROM accepted",.None)? == "0"
+        assert scalar(db,"SELECT count(*) FROM records",.None)? == "1"
+    }
+}
+
+test "SQLite totals carry across the signed limit, target-one credits and separate commits" {
+    provide { Native } {
+        let cfg = Config { database: ":memory:" }
+        let db = open_writer(cfg)?
+        defer Native.db_close(db)
+        let total = std.bigint.BigInt.zero()
+        for i in 0..3 {
+            let b = Batch {}
+            for units in ["9223372036854775807","1","50000000000000000000000000",MAX_MICRO] {
+                let s = sample_share(120+i,1)
+                s.credited = std.json.Number { text: units.clone() }
+                b.add(cfg,move s)?
+                total = total.add(std.bigint.BigInt.parse(units)?)
+            }
+            b.save(cfg,db)?
+            let actual = scalar(db,"SELECT CAST(pp_sum(credits) AS TEXT) FROM history WHERE span=60",.None)?
+            assert actual == total.to_str()
+            assert scalar(db,"SELECT typeof(credits) FROM history WHERE span=86400",.None)? == "blob"
+        }
+        assert (try scalar(db,"SELECT pp_add('1','bad')",.None)).is_err()
+        assert (try scalar(db,"SELECT pp_add(printf('%096d',1)||'1','0')",.None)).is_err()
+    }
+}
+
+test "server journal counters, binary payloads and legacy JSON share replay" {
+    provide { Native } {
+        let cfg = Config { server: true, database: ":memory:", raw_days: 14 }
+        let db = open_writer(cfg)?
+        defer Native.db_close(db)
+        let s = sample_share(100,1)
+        s.hash = "0000000000000000000000000000000000000000000000000000000000000001"
+        let b = Batch { origin: std.u64.MAX, sequence: 27 }
+        b.add(cfg, s.clone())?
+        b.save(cfg,db)?
+        let counter = "SELECT batches||'/'||shares FROM journal_stats"
+        assert scalar(db,counter,.None)? == "1/1"
+        let meta = scalar(db,"SELECT data FROM outbox",.None)?
+        let bytes = scalar_bytes(db,"SELECT payload FROM outbox",.None)?
+        let bad: Option<JournalBatch> = try read_journal(meta,std.bytes.Bytes.new())
+        assert bad.is_none()
+        let current = read_journal(meta,move bytes)?
+        assert current.origin == std.u64.MAX && current.sequence == 27
+        assert current.count == 1 && !current.blocks && !current.templates
+        // The first journal format predates the assigned field.
+        let legacy_share = std.json.encode(s).replace("\"assigned\":0,","")
+        assert !legacy_share.contains("assigned")
+        let old = "{\"shares\":[${legacy_share}],\"blocks\":[],\"templates\":[]}"
+        let legacy = read_journal(old,std.bytes.Bytes.new())?
+        assert legacy.origin == 0 && legacy.sequence == 0
+        assert legacy.count == 1 && std.enc.hex_str(legacy.rows) == std.enc.hex_str(current.rows)
+        execute(db,"DROP TRIGGER journal_enqueue; DROP TRIGGER journal_dequeue; DROP TABLE journal_stats")?
+        bind(db,"INSERT INTO outbox(data) VALUES(?1)",old)?
+        execute(db,JOURNAL_COUNTERS)?
+        execute(db,JOURNAL_COUNTERS)?
+        assert scalar(db,counter,.None)? == "2/2"
+        execute(db,"BEGIN; DELETE FROM outbox; ROLLBACK")?
+        assert scalar(db,counter,.None)? == "2/2"
+        execute(db,"DELETE FROM outbox")?
+        assert scalar(db,counter,.None)? == "0/0"
+        let unknown: Option<JournalBatch> = try read_journal(r#"{"copy":99,"count":0,"blocks":[],"templates":[]}"#,std.bytes.Bytes.new())
+        assert unknown.is_none()
+        s.extra2 = "00"
+        assert (try copy_rows([s])).is_err()
+    }
+}
+
+test "malformed credits never become zero and stored output is constrained" {
+    let b = Batch {}
+    let s = sample_share(60,1)
+    b.add(Config {},s.clone())?
+    for bad in ["0","", "1e19","-1","7.5","${MAX_MICRO}0","00"] {
+        s.credited = std.json.Number { text: bad.clone() }
+        assert (try b.add(Config {},s.clone())).is_err()
+    }
+    assert b.count == 1
+    let f = Found { hash: std.enc.hex_32([0u8;32]), address: "a", worker: "b", reward: 2, at: 1,
+            height: 3, status: "accepted" }
+    assert block_page("[${std.json.encode(f)}]")? == "[${std.json.encode(f)}]"
+    f.worker = "bad\nname"
+    assert (try block_page("[${std.json.encode(f)}]")).is_err()
+    f.worker = "worker"
+    f.status = "bad\"field"
+    assert (try block_page("[${std.json.encode(f)}]")).is_err()
+}

@@ -1,0 +1,22 @@
+[package]
+name = "pool-sv2"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+noise_sv2 = "=2.1.0"
+framing_sv2 = "=9.0.0"
+secp256k1 = { version = "=0.28.2", features = ["rand-std"] }
+bs58 = { version = "=0.5.1", features = ["check"] }
+zeroize = "1.8"
+libc = "0.2"
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"
+codegen-units = 1

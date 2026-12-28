@@ -1,0 +1,115 @@
+namespace public_pool
+
+// All identifiers in persisted records include a process epoch. A restarted
+// instance can allocate job 1 without colliding with a previously stored job.
+@derive(std.Json)
+struct Miner {
+    address: str
+    worker: str
+    session: str
+    extra1: str
+    agent: str
+    tls: bool
+    started: u64
+}
+
+@derive(std.Json)
+struct Share {
+    miner: Miner
+    at_us: u64
+    job: str
+    template_id: str
+    assigned: std.json.Number = std.json.Number { text: "0" }
+    credited: std.json.Number
+    actual: f64
+    hash: str
+    nonce: str
+    extra2: str
+    version: str
+    ntime: str
+    candidate: bool
+}
+
+fn valid_credit(s: Share) -> bool {
+    let amount = s.credited.text
+    let assigned = s.assigned.text
+    if amount == "0" { return s.candidate && valid_micro(assigned) }
+    // Journal entries from before the separate assigned column use zero.
+    valid_micro(amount) && (assigned == "0" || assigned == amount)
+}
+
+@derive(std.Json)
+struct Found {
+    hash: str
+    height: u64
+    address: str
+    worker: str
+    reward: u64
+    at: u64
+    status: str
+}
+
+fn valid_found(f: Found) -> bool {
+    (try parse_hash(f.hash)).is_ok() && ascii_name(f.status,96) && plain_text(f.worker,64) &&
+        ascii_name(f.address,90) && f.height <= 0x7fffffff && f.reward <= 2100000000000000 &&
+        f.at <= 8640000000000
+}
+
+// Re-encode only known fields from stored data before serving the public API.
+fn block_page(data: str) -> str fails { DbError } {
+    if data.len() > 262144 { fail DbError {} }
+    let .Ok(rows) = try std.json.decode<Vec<Found>>(data) else { fail DbError {} }
+    if rows.len() > 100 { fail DbError {} }
+    for found in rows { if !valid_found(found) { fail DbError {} } }
+    std.json.encode(rows)
+}
+
+struct BlockUpdate { found: Found, pending: str = "" }
+
+enum Event {
+    Connect(Miner)
+    Disconnect(str)
+    Accepted(Share)
+    Rejected { session: str, stale: bool }
+    Difficulty { session: str, units: str }
+    TemplateData(str)
+}
+
+// Keep room for disconnects from already admitted sockets. Stop admitting
+// new clients before a burst can consume this reserve. A separate queue
+// gives accepted work priority over live statistics during reconnects.
+const EVENT_WATERMARK: u64 = 200000
+const SHARE_WATERMARK: u64 = 50000
+
+fn emit(hub: Hub, move e: Event) {
+    if e is .TemplateData(_) {
+        // Reserve 1,024 queue entries for reconstruction recipes even when
+        // the local drive is temporarily unwritable.
+        if hub.persist.try_send(move e).is_err() { let _ = hub.missed.fetch_add(1, .Relaxed) }
+        return
+    }
+    if e is .Accepted(_) {
+        if hub.persist.len() >= SHARE_WATERMARK || hub.persist.try_send(e.clone()).is_err() {
+            let _ = hub.missed_shares.fetch_add(1, .Relaxed)
+            let _ = hub.missed.fetch_add(1, .Relaxed)
+        }
+    }
+    if !(e is .Disconnect(_)) && hub.events.len() >= EVENT_WATERMARK {
+        let _ = hub.missed.fetch_add(1,.Relaxed)
+        return
+    }
+    if hub.events.try_send(move e).is_err() { let _ = hub.missed.fetch_add(1, .Relaxed) }
+}
+
+// The complete Merkle path and coinbase recipe let operators reconstruct a
+// header after the full transaction template leaves memory.
+fn template_record(cfg: Config, hub: Hub, work: Work) -> str {
+    let path = Vec.new<str>()
+    for item in work.branch { path.push(std.enc.hex_32(item)) }
+    let id = "${hub.run_id}-${work.generation}"
+    let first = std.enc.hex_str(work.coinbase1)
+    let last = std.enc.hex_str(work.commitment)
+    let fee = std.enc.hex_str(cfg.fee.script)
+    let prev = std.enc.hex_32(work.prev)
+    "{\"id\":\"$id\",\"height\":${work.height},\"prev\":\"$prev\",\"bits\":${work.bits},\"reward\":${work.reward},\"first\":\"$first\",\"commitment\":\"$last\",\"branch\":${std.json.encode(path)},\"fee\":\"$fee\",\"bps\":${cfg.fee.bps}}"
+}

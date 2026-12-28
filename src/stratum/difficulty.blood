@@ -1,0 +1,123 @@
+namespace public_pool
+
+// Canonical decimal microdifficulty. A target of one is the largest finite
+// difficulty that can be requested. This is (65535 << 208) * 1000000.
+const MAX_MICRO: str = "26959535291011309493156476344723991336010898738574164086137773096960000000"
+
+fn less_micro(a: str, b: str) -> bool {
+    if a.len() != b.len() { return a.len() < b.len() }
+    a < b
+}
+
+fn valid_micro(s: str) -> bool {
+    if s.is_empty() || s.byte(0) == '0' || less_micro(MAX_MICRO,s) { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+    }
+    true
+}
+
+fn at_least(requested: str, minimum: str) -> str {
+    if less_micro(requested, minimum) { minimum.clone() } else { requested.clone() }
+}
+
+// Parse the original numeric token. Bound both spelling and exponent before
+// any conversion or allocation. Round half up to the nearest micro-unit, but
+// never round an out-of-range request into the accepted interval.
+fn difficulty_units(value: str) -> str {
+    if value.len() == 0 || value.len() > 96 { return "" }
+    let digits = [0u8;96]
+    let count = 0u64
+    let fraction = 0u64
+    let point = false
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == 'e' || c == 'E' { break }
+        if c == '.' && !point { point = true }
+        else if c >= '0' && c <= '9' {
+            digits[count] = c
+            count += 1
+            if point { fraction += 1 }
+        } else { return "" }
+        i += 1
+    }
+    if count == 0 || (point && fraction == 0) { return "" }
+    let places = count - fraction + 6
+    if i < value.len() {
+        i += 1
+        if i == value.len() { return "" }
+        let negative = value.byte(i) == '-'
+        if negative || value.byte(i) == '+' { i += 1 }
+        if i == value.len() { return "" }
+        let .Ok(exp) = try bounded_uint(value[i..value.len()],104) else { return "" }
+        if negative {
+            if exp >= places { return "" }
+            places -= exp
+        } else { places += exp }
+    }
+    let first = 0u64
+    while first < count && digits[first] == '0' { first += 1 }
+    if first == count || first >= places || places-first > MAX_MICRO.len() { return "" }
+    let raw = std.bytes.Bytes.with_capacity(places-first)
+    for j in first..places { raw.push_byte(if j < count { digits[j] } else { '0' }) }
+    let result = raw.to_str() ?? ""
+    if !valid_micro(result) { return "" }
+    if places < count {
+        if result == MAX_MICRO {
+            for j in places..count { if digits[j] != '0' { return "" } }
+        } else if digits[places] >= '5' {
+            let .Ok(n) = try std.bigint.BigInt.parse(result) else { return "" }
+            result = n.add(std.bigint.BigInt.one()).to_str()
+        }
+    }
+    result
+}
+
+// Keep pool API numbers and set_difficulty exact, including across 2^64.
+fn decimal_difficulty(micro: str) -> str {
+    let digits = micro.clone()
+    if digits.len() <= 6 {
+        let zeros = "0000000"[digits.len()..7].clone()
+        digits = "$zeros$digits"
+    }
+    let point = digits.len()-6
+    let end = digits.len()
+    while end > point && digits.byte(end-1) == '0' { end -= 1 }
+    let n = digits[0..point].clone()
+    if end > point { n.push("."); n.push(digits[point..end]) }
+    n
+}
+
+fn scale_micro(micro: str, top: u64, bottom: u64) -> str {
+    if bottom == 0 { return micro.clone() }
+    let .Ok(n) = try std.bigint.BigInt.parse(micro) else { return micro.clone() }
+    let product = n.mul(std.bigint.BigInt.from_u64(top))
+    let .Ok(next) = try product.div(std.bigint.BigInt.from_u64(bottom)) else { return micro.clone() }
+    let result = next.to_str()
+    if less_micro(MAX_MICRO,result) { MAX_MICRO } else { result }
+}
+
+test "decimal difficulty includes 50 exa, larger values and the target-one boundary" {
+    assert difficulty_units("0.000001") == "1" && difficulty_units("1e-6") == "1"
+    assert difficulty_units(".125") == "125000"
+    assert difficulty_units("1.2345675") == "1234568"
+    assert difficulty_units("5.0E+10") == "50000000000000000"
+    assert difficulty_units("49999999999.999999") == "49999999999999999"
+    assert difficulty_message("49999999999999999").contains("49999999999.999999")
+    assert decimal_difficulty("1") == "0.000001"
+    assert decimal_difficulty("125000") == "0.125"
+    assert decimal_difficulty("10000000") == "10"
+    let exa = "50000000000000000000"
+    assert difficulty_units("5e19") == "${exa}000000"
+    assert decimal_difficulty(difficulty_units(exa)) == exa
+    assert decimal_difficulty(difficulty_units("50000000000000000000.000001")) == "50000000000000000000.000001"
+    assert difficulty_units(decimal_difficulty(MAX_MICRO)) == MAX_MICRO
+    assert difficulty_units("${decimal_difficulty(MAX_MICRO)}.0000001") == ""
+    assert scale_micro(MAX_MICRO,4,1) == MAX_MICRO
+    assert scale_micro(difficulty_units(exa),1,4) == difficulty_units("12500000000000000000")
+    for bad in ["", "0", "0.00000099", "-1", "1e99", "1e-999999", "1e+", "1.2.3", "nan", "inf",
+                "2.696e67", "1 ", "1e-7"] {
+        assert difficulty_units(bad) == ""
+    }
+}

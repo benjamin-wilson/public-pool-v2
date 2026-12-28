@@ -1,0 +1,11 @@
+services:
+  pool:
+    environment:
+      POOL_BITCOIN_IPC_SOCKET: /run/bitcoin-ipc/node.sock
+    volumes:
+      - type: bind
+        source: "${POOL_IPC_DIRECTORY:?set the directory containing the Bitcoin Core node.sock}"
+        target: /run/bitcoin-ipc
+        read_only: true
+        bind:
+          create_host_path: false

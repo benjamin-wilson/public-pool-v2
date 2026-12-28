@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#101d2c" />
+    <title>Public Pool · Solo mining</title>
+    <link rel="icon" href="/logo.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+    <script defer src="/particles.js"></script>
+  </head>
+  <body>
+    <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="i-overview" viewBox="0 0 24 24">
+        <rect x="3" y="3" width="7" height="7" rx="1.4" />
+        <rect x="14" y="3" width="7" height="7" rx="1.4" />
+        <rect x="3" y="14" width="7" height="7" rx="1.4" />
+        <rect x="14" y="14" width="7" height="7" rx="1.4" />
+      </symbol>
+      <symbol id="i-block" viewBox="0 0 24 24">
+        <path d="m12 2 9 5v10l-9 5-9-5V7l9-5Zm0 10 9-5m-9 5L3 7m9 5v10M7.5 4.5l9 5" />
+      </symbol>
+      <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5" /></symbol>
+      <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l4-5 4 2 6-8" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24">
+        <rect x="8" y="8" width="12" height="13" rx="2" />
+        <path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2" />
+      </symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24">
+        <circle cx="10.5" cy="10.5" r="6.5" />
+        <path d="m15 15 5.8 5.8" />
+      </symbol>
+      <symbol id="i-chip" viewBox="0 0 24 24">
+        <rect x="5" y="5" width="14" height="14" rx="2.5" />
+        <rect x="9" y="9" width="6" height="6" rx="1" />
+        <path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3" />
+      </symbol>
+      <symbol id="i-star" viewBox="0 0 24 24">
+        <path d="m12 2.3 3 6.2 6.8.9-4.9 4.9 1.2 6.8-6.1-3.2-6.1 3.2 1.2-6.8-4.9-4.9L9 8.5Z" />
+      </symbol>
+      <symbol id="i-good" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="m8 12 2.6 2.6L16.5 9" />
+      </symbol>
+      <symbol id="i-bad" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="m9 9 6 6m0-6-6 6" />
+      </symbol>
+      <symbol id="i-time" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 6v6l4 2" />
+      </symbol>
+      <symbol id="i-info" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 11v5m0-9v.5" />
+      </symbol>
+      <symbol id="i-nodes" viewBox="0 0 24 24">
+        <circle cx="4" cy="16" r="2.5" />
+        <circle cx="10" cy="5" r="2.5" />
+        <circle cx="20" cy="12" r="2.5" />
+        <circle cx="13" cy="20" r="2" />
+        <path d="m5 14 4-7m3-1 6 4M6 17l5 2m4-1 4-4M10 8l3 10" />
+      </symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6" /></symbol>
+      <symbol id="i-trophy" viewBox="0 0 24 24">
+        <path d="M6 3h12v6a6 6 0 0 1-12 0V3Zm0 2H2v1a5 5 0 0 0 5 5m11-6h4v1a5 5 0 0 1-5 5m-5 4v5m-4 1h8" />
+      </symbol>
+      <symbol id="i-heart" viewBox="0 0 24 24">
+        <path d="M12 21 3.8 12.6C-1.8 6.9 6.3-.9 12 5.6c5.7-6.5 13.8 1.3 8.2 7Z" />
+      </symbol>
+    </svg>
+    <canvas id="particles" class="sky" aria-hidden="true"></canvas>
+    <div class="wrap">
+      <header>
+        <nav aria-label="Pool views">
+          <a href="#overview" id="overviewLink" aria-current="page"
+            ><svg aria-hidden="true"><use href="#i-overview" /></svg>Overview</a
+          >
+          <a href="#blocks" id="blockLink"
+            ><svg aria-hidden="true"><use href="#i-block" /></svg>Blocks</a
+          >
+          <a href="#diagnostics" id="diagnosticsLink"
+            ><svg aria-hidden="true"><use href="#i-pulse" /></svg>Diagnostics</a
+          >
+        </nav>
+        <div class="tools">
+          <div class="health">
+            <span id="status" role="status">Connecting</span>
+            <span id="network">Bitcoin</span>
+          </div>
+          <button id="connect" disabled>
+            <svg aria-hidden="true"><use href="#i-plus" /></svg>Connect miner
+          </button>
+        </div>
+      </header>
+      <main>
+        <div id="instance" hidden></div>
+        <section class="panel hero" id="hero">
+          <div class="identity">
+            <a class="brand" href="#overview" aria-label="Public Pool home"><img src="/logo.svg" alt="" /></a>
+            <div class="brand-text">
+              <a id="back" href="#overview" hidden
+                ><svg aria-hidden="true"><use href="#i-arrow" /></svg>Public Pool</a
+              >
+              <h1 id="title">Public Pool</h1>
+              <div id="intro">
+                <p>Fully open source Bitcoin mining pool</p>
+                <div class="badges">
+                  <span class="solo">Solo</span>
+                  <strong id="fee-label">—</strong>
+                  <span class="motto">No second best.</span>
+                </div>
+              </div>
+              <div id="filter" hidden><code id="selected"></code></div>
+            </div>
+          </div>
+          <div class="access">
+            <div id="connection">
+              <div class="connection-line" id="tcp-line">
+                <span>Stratum V1</span>
+                <code id="tcp-url">—</code>
+                <button
+                  class="copy-icon"
+                  data-copy="tcp-url"
+                  aria-label="Copy Stratum V1 URL"
+                  title="Copy Stratum V1 URL"
+                  disabled
+                >
+                  <svg aria-hidden="true"><use href="#i-copy" /></svg>
+                </button>
+              </div>
+              <div class="connection-line" id="tls-line" hidden>
+                <span>V1 + TLS</span>
+                <code id="tls-url"></code>
+                <button class="copy-icon" data-copy="tls-url" aria-label="Copy TLS URL" title="Copy TLS URL">
+                  <svg aria-hidden="true"><use href="#i-copy" /></svg>
+                </button>
+              </div>
+              <div class="connection-line" id="sv2-line" hidden>
+                <span>Stratum V2</span>
+                <code id="sv2-url"></code>
+                <button class="copy-icon" data-copy="sv2-url" aria-label="Copy Stratum V2 URL" title="Copy Stratum V2 URL">
+                  <svg aria-hidden="true"><use href="#i-copy" /></svg>
+                </button>
+              </div>
+              <div class="connection-line" id="sv2-key-line" hidden>
+                <span>V2 key</span>
+                <code id="sv2-key"></code>
+                <button class="copy-icon" data-copy="sv2-key" aria-label="Copy V2 authority public key" title="Copy V2 authority public key">
+                  <svg aria-hidden="true"><use href="#i-copy" /></svg>
+                </button>
+              </div>
+              <div class="connection-line">
+                <span>Username</span>
+                <code id="login-format">&lt;BTC address&gt;.&lt;worker name&gt;</code>
+                <button
+                  class="copy-icon"
+                  data-copy="login-format"
+                  aria-label="Copy username format"
+                  title="Copy username format"
+                >
+                  <svg aria-hidden="true"><use href="#i-copy" /></svg>
+                </button>
+              </div>
+            </div>
+            <form id="lookup">
+              <label for="address">Find your miners</label>
+              <div class="lookup-input">
+                <div class="search">
+                  <svg aria-hidden="true"><use href="#i-search" /></svg>
+                  <input
+                    id="address"
+                    maxlength="90"
+                    spellcheck="false"
+                    autocapitalize="none"
+                    autocomplete="off"
+                    placeholder="Enter a Bitcoin address"
+                    required
+                  />
+                </div>
+                <button type="submit" class="primary">
+                  My Miners <svg aria-hidden="true"><use href="#i-arrow" /></svg>
+                </button>
+              </div>
+            </form>
+          </div>
+        </section>
+        <p id="notice" role="alert" hidden></p>
+        <p id="testnet-note" class="note" hidden>
+          <svg aria-hidden="true"><use href="#i-info" /></svg>
+          <span
+            ><strong>Private regtest</strong> &nbsp;Blocks can arrive in seconds and have no monetary value.
+            Only shares that meet the assigned difficulty count toward hashrate.</span
+          >
+        </p>
+        <div id="dashboard">
+          <section class="panel totals" aria-label="Live statistics" aria-describedby="stats-scope">
+            <div>
+              <h2>
+                <svg class="blue" aria-hidden="true"><use href="#i-chip" /></svg>Active workers
+              </h2>
+              <strong id="workers">—</strong>
+            </div>
+            <div>
+              <h2>
+                <svg class="amber" aria-hidden="true"><use href="#i-star" /></svg>Best difficulty
+              </h2>
+              <strong id="best">—</strong>
+            </div>
+            <div>
+              <h2>
+                <svg class="green" aria-hidden="true"><use href="#i-good" /></svg>Accepted shares
+              </h2>
+              <strong id="accepted">—</strong>
+            </div>
+            <div>
+              <h2>
+                <svg class="red" aria-hidden="true"><use href="#i-bad" /></svg>Rejected shares
+              </h2>
+              <strong id="rejected">—</strong>
+            </div>
+            <div>
+              <h2>
+                <svg class="violet" aria-hidden="true"><use href="#i-time" /></svg>Stale shares
+              </h2>
+              <strong id="stale">—</strong>
+            </div>
+          </section>
+          <p id="stats-scope" class="caption"></p>
+          <div class="grid">
+            <section class="panel chart">
+              <div class="panel-top">
+                <div>
+                  <h2>
+                    <svg class="amber" aria-hidden="true"><use href="#i-chart" /></svg
+                    ><span id="rate-label">Solo hashrate</span>
+                  </h2>
+                  <div class="value" id="rate">—</div>
+                  <div class="rate-periods">
+                    <span id="rate-average">5–6 min average</span>
+                    <span id="rate-minute" hidden></span>
+                  </div>
+                </div>
+                <div class="segments" aria-label="Chart duration" role="group">
+                  <button aria-pressed="false">1h</button><button aria-pressed="true">24h</button>
+                  <button aria-pressed="false">7d</button><button aria-pressed="false">30d</button>
+                  <button aria-pressed="false">1y</button>
+                </div>
+              </div>
+              <div id="plot">
+                <canvas
+                  aria-label="Historical hashrate over time"
+                  role="img"
+                  tabindex="0"
+                  aria-describedby="chart-help"
+                ></canvas>
+                <span id="chart-help" class="visually-hidden"
+                  >Use the arrow keys to inspect a time interval.</span
+                >
+                <div id="empty">Waiting for history</div>
+              </div>
+              <div class="chart-footer"><span id="interval"></span><span id="cursor"></span></div>
+            </section>
+            <section class="panel block">
+              <div class="block-title">
+                <svg class="blue" aria-hidden="true"><use href="#i-block" /></svg>Mining block
+              </div>
+              <div class="value" id="height">—</div>
+              <svg class="chain" aria-hidden="true" viewBox="0 0 116 92">
+                <defs>
+                  <g id="cube" stroke="currentColor" stroke-linejoin="round">
+                    <path d="M0 0l15-8 15 8-15 8Z" fill="currentColor" fill-opacity=".24" />
+                    <path d="M0 0l15 8v17L0 17Z" fill="currentColor" fill-opacity=".10" />
+                    <path d="M30 0 15 8v17l15-8Z" fill="currentColor" fill-opacity=".05" />
+                  </g>
+                </defs>
+                <g stroke-width=".9" stroke-dasharray="2 3" opacity=".55">
+                  <path d="m8 51 53-28 51 27M8 58l52 28 51-26M26 75l86-46M95 79 12 34" />
+                </g>
+                <use href="#cube" x="46" y="18" opacity=".38" />
+                <use href="#cube" x="27" y="29" opacity=".65" />
+                <use href="#cube" x="65" y="29" opacity=".65" />
+                <use href="#cube" x="46" y="40" />
+                <use href="#cube" x="46" y="19" class="amber" />
+              </svg>
+              <dl>
+                <div>
+                  <dt>Block reward</dt>
+                  <dd id="reward">—</dd>
+                </div>
+                <div>
+                  <dt>Transactions</dt>
+                  <dd id="txs">—</dd>
+                </div>
+                <div>
+                  <dt>Network difficulty</dt>
+                  <dd id="difficulty">—</dd>
+                </div>
+                <div>
+                  <dt>Operator fee</dt>
+                  <dd id="fee">—</dd>
+                </div>
+              </dl>
+            </section>
+          </div>
+          <section class="panel listing" id="history-panel" hidden>
+            <div class="list-header">
+              <h2>Worker history <span id="history-range"></span></h2>
+              <div id="history-pages" hidden>
+                <button id="history-prev">Previous</button><button id="history-next">Next</button>
+              </div>
+            </div>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Worker</th>
+                    <th>Average hashrate</th>
+                    <th>Accepted</th>
+                    <th>Credited difficulty</th>
+                    <th>Best difficulty</th>
+                    <th>Last active interval</th>
+                  </tr>
+                </thead>
+                <tbody id="history-rows"></tbody>
+              </table>
+            </div>
+          </section>
+          <section class="panel listing" id="worker-panel" hidden>
+            <div class="list-header">
+              <h2>Live workers</h2>
+              <div id="live-pages" hidden>
+                <button id="previous">Previous</button><button id="next">Next</button>
+              </div>
+            </div>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Worker</th>
+                    <th>Hashrate</th>
+                    <th>Difficulty</th>
+                    <th>Best</th>
+                    <th>Accepted</th>
+                    <th>Rejected</th>
+                    <th>Last share</th>
+                    <th>Uptime</th>
+                  </tr>
+                </thead>
+                <tbody id="worker-rows"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+        <section class="panel" id="score-panel" aria-labelledby="score-heading">
+          <div class="list-header">
+            <h2 id="score-heading"><svg class="amber" aria-hidden="true"><use href="#i-trophy" /></svg>High scores</h2>
+            <p>All-time top 10 · One best share per payout address</p>
+          </div>
+          <div class="scroll">
+            <table aria-labelledby="score-heading">
+              <thead>
+                <tr>
+                  <th scope="col">Rank</th>
+                  <th scope="col">Best difficulty</th>
+                  <th scope="col">Device</th>
+                  <th scope="col">When</th>
+                </tr>
+              </thead>
+              <tbody id="score-rows"><tr><td colspan="4">Loading high scores…</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="panel listing" id="block-panel">
+          <div class="list-header">
+            <h2 id="blocks-label">Recent blocks</h2>
+            <a id="all" href="#blocks">View all →</a>
+            <div id="block-pages" hidden>
+              <span id="block-page"></span>
+              <button id="newer">Newer</button><button id="older">Older</button>
+            </div>
+          </div>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Height</th>
+                  <th>Time found</th>
+                  <th>Worker</th>
+                  <th>Reward</th>
+                  <th>Block hash</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="block-rows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="panel" id="donate" aria-labelledby="donate-heading">
+          <div>
+            <h2 id="donate-heading"><svg aria-hidden="true"><use href="#i-heart" /></svg>Donate</h2>
+            <p>Support Public Pool with a voluntary Bitcoin mainnet donation.</p>
+          </div>
+          <div class="donation">
+            <img src="/qr-code-ln.svg" alt="Lightning donation QR code" width="140" height="140" loading="lazy" />
+            <div>
+              <h3>Lightning</h3>
+              <code id="donate-ln">public_pool@strike.me</code>
+              <button data-copy="donate-ln" title="Copy Lightning address" aria-label="Copy Lightning address">
+                <svg aria-hidden="true"><use href="#i-copy" /></svg>Copy address
+              </button>
+            </div>
+          </div>
+          <div class="donation">
+            <img src="/qr-code-onchain.svg" alt="On-chain donation QR code" width="140" height="140" loading="lazy" />
+            <div>
+              <h3>On-chain</h3>
+              <code id="donate-chain">bc1q99n3pu025yyu0jlywpmwzalyhm36tg5u37w20d</code>
+              <button data-copy="donate-chain" title="Copy on-chain address" aria-label="Copy on-chain address">
+                <svg aria-hidden="true"><use href="#i-copy" /></svg>Copy address
+              </button>
+            </div>
+          </div>
+        </section>
+        <section id="diagnostic-panel" hidden>
+          <div class="grid">
+            <section class="panel detail">
+              <h2>
+                <svg class="amber" aria-hidden="true"><use href="#i-pulse" /></svg>Job propagation
+              </h2>
+              <p>Time from a prepared template to completed V1 socket writes for the latest job.</p>
+              <dl id="latency"></dl>
+            </section>
+            <section class="panel detail">
+              <h2>
+                <svg class="green" aria-hidden="true"><use href="#i-good" /></svg>Services
+              </h2>
+              <p>Current process and storage status</p>
+              <dl id="services"></dl>
+            </section>
+            <section class="panel detail">
+              <h2>
+                <svg class="amber" aria-hidden="true"><use href="#i-chart" /></svg>Rejected shares
+              </h2>
+              <p>Submissions from authorized V1 workers since startup</p>
+              <dl id="rejections"></dl>
+              <h2 class="secondary">
+                <svg class="blue" aria-hidden="true"><use href="#i-pulse" /></svg>Admission
+              </h2>
+              <p>Application readiness and refused connections</p>
+              <dl id="admission"></dl>
+            </section>
+            <section class="panel detail">
+              <h2>
+                <svg class="blue" aria-hidden="true"><use href="#i-chip" /></svg>Connections
+              </h2>
+              <p>Live sockets across all protocols and V1 session totals since startup</p>
+              <dl id="sessions"></dl>
+            </section>
+            <section class="panel detail" id="login-details" hidden>
+              <h2>
+                <svg class="blue" aria-hidden="true"><use href="#i-chip" /></svg>Failed login attempts
+              </h2>
+              <p>One connection can make several attempts before authorization.</p>
+              <dl id="login-errors"></dl>
+              <h2 class="secondary">
+                <svg class="amber" aria-hidden="true"><use href="#i-pulse" /></svg>Login timeouts
+              </h2>
+              <p>Connection progress at the 15-second deadline</p>
+              <dl id="login-timeouts"></dl>
+            </section>
+            <section class="panel detail" id="share-details" hidden>
+              <h2>
+                <svg class="green" aria-hidden="true"><use href="#i-chart" /></svg>Time to first share
+              </h2>
+              <p>From authorization to the first accepted share per connection</p>
+              <dl id="first-shares"></dl>
+              <h2 class="secondary">
+                <svg class="amber" aria-hidden="true"><use href="#i-pulse" /></svg>Invalid share reasons
+              </h2>
+              <p>Breakdown of the invalid submissions counted above</p>
+              <dl id="invalid-shares"></dl>
+            </section>
+            <section class="panel detail" id="sv2-details" hidden>
+              <h2><svg class="blue" aria-hidden="true"><use href="#i-chip" /></svg>Native Stratum V2</h2>
+              <p>Encrypted connections and local mining channels. Binary relays are counted separately.</p>
+              <dl id="sv2-stats"></dl>
+            </section>
+            <section class="panel detail" id="sv2-reasons" hidden>
+              <h2><svg class="amber" aria-hidden="true"><use href="#i-chart" /></svg>V2 rejected shares</h2>
+              <p id="sv2-reason-note"></p>
+              <dl id="sv2-rejections"></dl>
+              <div id="sv2-invalid-details" hidden>
+                <h2 class="secondary">Invalid V2 submissions</h2>
+                <dl id="sv2-invalid"></dl>
+              </div>
+            </section>
+          </div>
+          <section class="panel detail">
+            <h2>
+              <svg class="blue" aria-hidden="true"><use href="#i-chip" /></svg>Networking workers
+            </h2>
+            <div id="lanes"></div>
+          </section>
+        </section>
+        <footer>
+          <span id="build">Public Pool</span>
+          <a href="https://github.com/benjamin-wilson/public-pool-v2" target="_blank" rel="noopener noreferrer">Source code</a>
+          <a href="/terms">Terms of Service</a>
+          <button id="motion" aria-pressed="true" type="button">
+            <svg aria-hidden="true"><use href="#i-nodes" /></svg><span>Background motion</span></button
+          ><span id="updated"></span>
+        </footer>
+      </main>
+    </div>
+    <div id="feedback" role="status" hidden></div>
+    <dialog id="setup" aria-labelledby="connect-heading">
+      <form method="dialog"><button class="close" aria-label="Close">×</button></form>
+      <div class="eyebrow" id="protocol-label">Stratum V1</div>
+      <h2 id="connect-heading">Connect your miner</h2>
+      <p id="connect-network"></p>
+      <p id="bind-help" hidden></p>
+      <div id="plain">
+        <label for="endpoint">Pool URL</label>
+        <div class="copy"><input id="endpoint" readonly /><button data-copy="endpoint">Copy</button></div>
+      </div>
+      <div id="secure" hidden>
+        <label for="tls">TLS URL</label>
+        <div class="copy"><input id="tls" readonly /><button data-copy="tls">Copy</button></div>
+      </div>
+      <div id="sv2-options" hidden>
+        <div class="field-label" id="sv2-label">Stratum V2 URL with key</div>
+        <div class="copy"><code id="sv2" aria-labelledby="sv2-label" tabindex="0"></code><button data-copy="sv2" aria-label="Copy Stratum V2 URL with key">Copy</button></div>
+        <div class="field-label" id="authority-label">V2 authority public key</div>
+        <div class="copy"><code id="authority" aria-labelledby="authority-label" tabindex="0"></code><button data-copy="authority" aria-label="Copy V2 authority public key">Copy</button></div>
+        <p>Verify the key with the operator before connecting. If your miner asks for the key separately, copy the URL and key from the overview.</p>
+      </div>
+      <label for="username">Username</label>
+      <div class="copy"><input id="username" readonly /><button data-copy="username">Copy</button></div>
+      <p>
+        <span id="username-help"></span> Use a unique worker name after the dot.
+        <span id="v1-password">For V1, set the password to <code>x</code> for automatic difficulty.</span>
+      </p>
+      <div class="note" id="payout"></div>
+    </dialog>
+  </body>
+</html>

@@ -1,0 +1,191 @@
+namespace public_pool
+
+// Only this small, immutable projection is published to each socket worker.
+// The complete transaction set stays with the coordinator and submitter.
+struct Work {
+    generation: u64
+    payload: u64 = 0
+    height: u64
+    prev: [u8; 32]
+    target: [u8; 32]
+    version: u32
+    required_bits: u32
+    bits: u32
+    timestamp: u32
+    mintime: u32
+    reward: u64
+    commitment: Vec<u8>
+    branch: Vec<[u8; 32]>
+    coinbase1: Vec<u8>
+    notify_head: str
+    notify_tail: str
+    published_ns: u64 = 0
+}
+
+struct Template {
+    work: Work
+    longpoll: str
+    transactions: str
+    count: u64
+}
+
+fn document(mut stream: std.json.Cursor) -> std.json.Cursor fails { std.json.Bad, Malformed } {
+    let .Some(cursor) = stream.next_doc()? else { fail Malformed { at: 0 } }
+    if !stream.at_end() { fail Malformed { at: stream.offset() } }
+    cursor
+}
+
+fn hash_pair(a: [u8; 32], b: [u8; 32]) -> [u8; 32] needs { Native } {
+    let buf = [0u8; 64]
+    for i in 0..32 {
+        buf[i] = a[i]
+        buf[i + 32] = b[i]
+    }
+    hash256(buf)
+}
+
+// Omit the unknown coinbase leaf. Its sibling at every level is the
+// first remaining node. Duplicate the rightmost node at odd tree widths.
+fn coinbase_branch(move leaves: Vec<[u8; 32]>) -> Vec<[u8; 32]> needs { Native } {
+    let branch = Vec.new<[u8; 32]>()
+    let size = leaves.len()
+    while size > 0 {
+        branch.push(leaves[0])
+        for i in 0..(size / 2) {
+            let left = 2*i + 1
+            let right = std.num.min(left+1, size-1)
+            let pair = hash_pair(leaves[left], leaves[right])
+            leaves[i] = pair
+        }
+        size = size / 2
+    }
+    branch
+}
+
+// Index the top-level object in one scan. Some Core fields occur after
+// several megabytes of transactions. Searching from the start for each
+// field adds a full traversal of that array for every lookup.
+fn required(fields: Map<str,std.json.Cursor>, key: str) -> std.json.Cursor from { fields }
+    fails { Malformed } {
+    let .Some(v) = fields.get_cloned(key) else { fail Malformed { at: 0 } }
+    v
+}
+
+priv fn optional(fields: Map<str,std.json.Cursor>, key: str) -> str fails { std.json.Bad } {
+    if fields.get_cloned(key) is .Some(v) { v.as_str()? } else { "" }
+}
+
+fn read_template(c: std.json.Cursor, generation: u64, network: str, run_id: u64) -> Template needs { Native } fails { std.json.Bad, Malformed } {
+    let cursor = c
+    let fields = Map.new<str,std.json.Cursor>()
+    while true {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = field.key_str()?
+        if fields.len() >= 128 || !ascii_name(key,128) || fields.contains(key) { fail Malformed { at: 0 } }
+        fields.insert(key, field.value)
+    }
+    let longpoll = optional(fields,"longpollid")?
+    if !plain_text(longpoll,256) { fail Malformed { at: 0 } }
+    let prev = reversed(parse_hash(required(fields,"previousblockhash")?.as_str()?)?)
+    let bits = parse_word(required(fields,"bits")?.as_str()?)?
+    let target = compact_target(bits)?
+    let limit = match network {
+        "regtest" => 0x207fffffu32,
+        "signet" => 0x1e0377aeu32,
+        _ => 0x1d00ffffu32
+    }
+    if !meets(target, compact_target(limit)?) { fail Malformed { at: 0 } }
+    let expected = optional(fields,"target")?
+    if fields.contains("target") {
+        if reversed(parse_hash(expected)?) != target { fail Malformed { at: 0 } }
+    }
+    let height = required(fields,"height")?.as_u64()?
+    let reward = required(fields,"coinbasevalue")?.as_u64()?
+    let base_version = required(fields,"version")?.as_u64()?
+    let min_time = required(fields,"mintime")?.as_u64()?
+    let cur_time = std.num.max(min_time, required(fields,"curtime")?.as_u64()?)
+    if height == 0 || height > 0x7fffffff || reward > 2100000000000000 ||
+       base_version > 0xffffffff || cur_time > 0xffffffff { fail Malformed { at: 0 } }
+    let bits_mask = required(fields,"vbrequired")?.as_u64()?
+    if bits_mask > 0xffffffff { fail Malformed { at: 0 } }
+    let required_bits = bits_mask.to_u32()
+    let version = base_version.to_u32() | required_bits
+    let timestamp = cur_time.to_u32()
+    let mintime = min_time.to_u32()
+    let challenge = optional(fields,"signet_challenge")?
+    let rules = required(fields, "rules")?
+    let segwit = false
+    let signet = false
+    let rule_count = 0u64
+    while true {
+        let .Some(item) = rules.next_elem()? else { break }
+        let rule = item.as_str()?
+        rule_count += 1
+        if rule_count > 64 || rule.is_empty() || !plain_text(rule,128) { fail Malformed { at: 0 } }
+        if rule == "!segwit" || rule == "segwit" { segwit = true }
+        else if rule == "!signet" || rule == "signet" { signet = true }
+        else if rule.starts_with("!") { fail Malformed { at: 0 } }
+    }
+    // A private OP_TRUE signet permits an empty solution under BIP325.
+    // Failing closed avoids wasting work on a chain requiring a signer.
+    if signet != (network == "signet") || (signet && challenge != "51") ||
+       (!signet && challenge != "") { fail Malformed { at: 0 } }
+
+    // Core can supply a default commitment before activation. A coinbase
+    // witness on a pre-SegWit chain would invalidate the proposed block.
+    let commitment = if segwit {
+        let witness = required(fields,"default_witness_commitment")?.as_str()?
+        if witness.len() != 76 { fail Malformed { at: 0 } }
+        std.enc.hex_decode_vec(witness)?
+    } else { Vec.new<u8>() }
+    if segwit && (commitment.len() != 38 || !std.enc.hex_str(commitment).starts_with("6a24aa21a9ed")) {
+        fail Malformed { at: 0 }
+    }
+    let txs = required(fields,"transactions")?
+    let leaves = Vec.new<[u8; 32]>()
+    let transactions = std.bytes.Bytes.with_capacity(std.num.min(8000000,txs.raw()?.len*2/3))
+    let hex = std.bytes.ByteSet.of("0123456789abcdef")
+    while true {
+        let .Some(tx) = txs.next_elem()? else { break }
+        // Inspect the two authoritative members once. An escaped duplicate
+        // key must not let a different ID and body survive in the same row.
+        let reader = tx
+        let id: Option<std.json.Cursor> = .None
+        let body: Option<std.json.Cursor> = .None
+        let members = 0u64
+        while true {
+            let .Some(member) = reader.next_field()? else { break }
+            members += 1
+            if members > 32 { fail Malformed { at: 0 } }
+            if member.key_eq("txid") {
+                if id.is_some() { fail Malformed { at: 0 } }
+                id = .Some(member.value)
+            } else if member.key_eq("data") {
+                if body.is_some() { fail Malformed { at: 0 } }
+                body = .Some(member.value)
+            }
+        }
+        let .Some(key) = id else { fail Malformed { at: 0 } }
+        let .Some(bytes) = body else { fail Malformed { at: 0 } }
+        let txid = key.as_str()?
+        let raw = bytes.as_str_raw()?
+        if raw.len < 20 || raw.len % 2 != 0 || raw.len > 8000000-transactions.len() || leaves.len() >= 100000 {
+            fail Malformed { at: 0 }
+        }
+        // Core is the trusted source of transaction bytes and txids.
+        // Do not deserialize and hash every transaction again during fanout.
+        if hex.find_first_not(raw,0).is_some() { fail Malformed { at: 0 } }
+        transactions.push_bytes(raw)
+        leaves.push(reversed(parse_hash(txid)?))
+    }
+    let count = leaves.len() + 1
+    let branch = coinbase_branch(move leaves)
+    let path = Vec.new<str>()
+    for item in branch { path.push(std.enc.hex_32(item)) }
+    let coinbase1 = coinbase_prefix(height,run_id,generation)
+    let notify_head = "\",\"${stratum_prev(prev)}\",\"${std.enc.hex_str(coinbase1)}\",\""
+    let notify_tail = "\",${std.json.encode(path)},\"${hex32(version)}\",\"${hex32(bits)}\",\"${hex32(timestamp)}\","
+    let work = Work { generation, height, prev, target, version, required_bits, bits, timestamp, mintime,
+        reward, commitment, branch, coinbase1, notify_head, notify_tail }
+    Template { work, longpoll, transactions: std.bytes.Bytes.into_str(move transactions)?, count }
+}

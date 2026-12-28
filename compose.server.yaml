@@ -1,0 +1,29 @@
+services:
+  pool:
+    environment:
+      POOL_PROFILE: server
+      POOL_STORAGE_POSTGRES: "host=timescale dbname=pool user=pool"
+      PGPASSWORD: "${POOL_DB_PASSWORD:?set a dedicated pool password}"
+    volumes:
+      - server-journal:/data
+  timescale:
+    image: timescale/timescaledb:2.32.3-pg16
+    restart: unless-stopped
+    command: ["postgres", "-c", "max_worker_processes=28", "-c", "timescaledb.max_background_workers=16"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: pool
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set a database admin password}"
+      POOL_DB_PASSWORD: "${POOL_DB_PASSWORD:?set a dedicated pool password}"
+      TIMESCALEDB_TELEMETRY: "off"
+    volumes:
+      - timescale:/var/lib/postgresql/data
+      - ./deploy/init-pool.sh:/docker-entrypoint-initdb.d/010_pool.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pool", "-d", "pool"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+volumes:
+  server-journal:
+  timescale:

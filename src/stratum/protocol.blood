@@ -1,0 +1,309 @@
+namespace public_pool
+
+const ROLL_MASK: u32 = 0x1fffe000
+
+fn ok(id: str, result: str) -> str {
+    "{\"id\":$id,\"error\":null,\"result\":$result}\n"
+}
+
+fn reject(id: str, code: u64, message: str) -> str {
+    "{\"id\":$id,\"error\":[$code,${std.json.encode(message)},null],\"result\":false}\n"
+}
+
+// Never splice wire bytes into a response. Normalize integer IDs, and
+// decode and re-encode string IDs so they stay inside one JSON string.
+priv fn request_id(key: std.json.Cursor) -> str fails { std.json.Bad, Malformed } {
+    if key.kind()? == .Str {
+        let text = key.as_str()?
+        if !plain_text(text,128) { fail Malformed { at: 0 } }
+        return std.json.encode(text)
+    }
+    if key.kind()? != .Number || key.raw()?.len > 20 { fail Malformed { at: 0 } }
+    let number = key.as_i64()?
+    "$number"
+}
+
+// Some V1 clients use null in an optional text slot. All actual strings
+// still undergo the same length, control character and UTF-8 checks.
+priv fn optional_text(v: std.json.Cursor) -> str fails { std.json.Bad } {
+    if v.kind()? == .Null { "" } else { v.as_str()? }
+}
+
+priv fn arity(p: std.json.Cursor, min: u64, max: u64) -> bool fails { std.json.Bad } {
+    let args = p
+    let count = 0u64
+    while args.next_elem()?.is_some() {
+        if count >= max { return false }
+        count += 1
+    }
+    count >= min
+}
+
+fn Session.configure(mut s: Session, id: str, p: std.json.Cursor, available: u32) -> str fails { std.json.Bad, Malformed } {
+    if s.login != "" { return reject(id, 20, "Already authorized") }
+    if !arity(p,2,2)? { return reject(id, 20, "Expected extensions and options") }
+    let names = p.index(0)?
+    let opts = p.index(1)?
+    if names.kind()? != .Array || opts.kind()? != .Object { return reject(id, 20, "Invalid extension options") }
+    let keys = Map.new<str,bool>()
+    let options = opts
+    let requested = ROLL_MASK
+    let minimum = 0u64
+    while true {
+        let .Some(entry) = options.next_field()? else { break }
+        let key = entry.key_str()?
+        if keys.len() >= 32 || !ascii_name(key,64) || keys.contains(key) {
+            return reject(id, 20, "Invalid or duplicate option")
+        }
+        if key == "version-rolling.mask" {
+            requested = parse_word(entry.value.as_str()?)? & ROLL_MASK
+        } else if key == "version-rolling.min-bit-count" {
+            minimum = entry.value.as_u64()?
+            if minimum > 32 { return reject(id, 20, "Invalid minimum bit count") }
+        }
+        keys.insert(key,true)
+    }
+    let results = Vec.new<str>()
+    let seen = Map.new<str,bool>()
+    let negotiated = s.negotiated
+    let mask = s.mask
+    while true {
+        let .Some(item) = names.next_elem()? else { break }
+        let name = item.as_str()?
+        if seen.len() >= 16 || !ascii_name(name,64) || seen.contains(name) ||
+           name == "version-rolling.mask" || name == "version-rolling.min-bit-count" {
+            return reject(id, 20, "Invalid or duplicate extension")
+        }
+        if name == "version-rolling" {
+            mask = requested & available
+            if mask != 0 && mask.popcount().to_u64() >= minimum {
+                negotiated = requested
+                results.push("\"version-rolling\":true,\"version-rolling.mask\":\"${hex32(mask)}\"")
+            } else {
+                negotiated = 0
+                mask = 0
+                results.push("\"version-rolling\":false")
+            }
+        } else {
+            results.push("${std.json.encode(name)}:false")
+        }
+        seen.insert(name,true)
+    }
+    // Commit together, only after the last extension has passed validation.
+    s.negotiated = negotiated
+    s.mask = mask
+    let fields = std.text.join(results, ",")
+    ok(id, "{$fields}")
+}
+
+fn Session.authorize(mut s: Session, id: str, p: std.json.Cursor, cfg: Config, hub: Hub,
+        mut book: Book, now: u64, wall: u64, mut issue: AuthIssue) -> str needs { Native } fails { std.json.Bad } {
+    issue = .Unsubscribed
+    if !s.subscribed { return reject(id, 25, "Not subscribed") }
+    issue = .Parameters
+    let args = p
+    let .Some(first) = args.next_elem()? else { return reject(id, 24, "Expected address.worker") }
+    issue = .Login
+    let login = first.as_str()?
+    if login.len() > 155 { return reject(id, 24, "Login too long") }
+    issue = .Password
+    let password = if args.next_elem()? is .Some(v) { optional_text(v)? } else { "" }
+    let setting = password.starts_with("d=") && !password.contains(",")
+    if args.next_elem()?.is_some() || !plain_text(password,if setting { 98 } else { 64 }) {
+        return reject(id, 24, "Invalid password")
+    }
+    issue = .Difficulty
+    let desired = ""
+    for token in password.split(",") {
+        if token.starts_with("d=") {
+            if desired != "" { return reject(id, 20, "Repeated difficulty") }
+            desired = difficulty_units(token[2..token.len()])
+            if desired == "" { return reject(id, 20, "Invalid difficulty") }
+        }
+    }
+    if s.login != "" {
+        if login == s.login { return ok(id, "true") }
+        return reject(id, 24, "Reconnect to change payout")
+    }
+    issue = .Unavailable
+    if !hub.online.load(.Acquire) || book.works.is_empty() { return reject(id, 20, "Node unavailable") }
+    let err = s.bind_login(move login,cfg,mut book,mut issue)
+    if err != "" { return reject(id,24,err) }
+    if !s.suggested && desired != "" { s.units = at_least(desired, cfg.minimum) }
+    s.connect_miner(hub,now,wall)
+    let reply = ok(id, "true")
+    reply.push(s.mask_update(book.roll_mask))
+    reply.push(difficulty_message(s.units))
+    reply.push(s.issue(book, cfg.fee, now, true))
+    reply
+}
+
+// One validated payout per V1 connection or native V2 channel. Do not
+// publish the new miner until all channel limits and options have passed.
+fn Session.bind_login(mut s: Session, move login: str, cfg: Config, mut book: Book,
+        mut issue: AuthIssue) -> str needs { Native } {
+    issue = .Login
+    if s.login != "" || login.len() > 155 { return "Invalid login" }
+    let parts = login.split(".")
+    if parts.len() > 2 || parts.is_empty() || parts[0].is_empty() { return "Expected address.worker" }
+    issue = .Worker
+    let worker = if parts.len() == 2 { parts[1].clone() } else { "worker" }
+    if !plain_text(worker,64) || worker.trim().is_empty() { return "Invalid worker" }
+    issue = .Address
+    let payout = try { book.payout(parts[0], cfg.network)? } catch {
+        _ => return "Invalid Bitcoin address or network"
+    }
+    s.address = parts[0].clone()
+    s.worker = worker
+    s.payout = payout
+    s.login = login
+    ""
+}
+
+fn Session.connect_miner(mut s: Session, hub: Hub, now: u64, wall: u64) {
+    if s.issued.is_empty() { s.issued = Vec.with_capacity<Issued>(16) }
+    s.interval_ns = now
+    s.started = wall
+    emit(hub, .Connect(s.miner()))
+    emit(hub, .Difficulty { session: s.session_id.clone(), units: s.units.clone() })
+}
+
+fn Session.adjust(mut s: Session, cfg: Config, hub: Hub, mut book: Book, now: u64) -> str {
+    emit(hub, .Difficulty { session: s.session_id.clone(), units: s.units.clone() })
+    let out = difficulty_message(s.units)
+    out.push(s.issue(book, cfg.fee, now, false))
+    out
+}
+
+fn Session.message(mut s: Session, data: [u8], cfg: Config, hub: Hub, mut book: Book,
+        mut counts: WorkerReport, now: u64, wall_us: u64) -> str needs { Native } fails { std.json.Bad, Malformed } {
+    if !shallow_frame(data) { fail Malformed { at: 0 } }
+    let stream = std.json.Cursor.new(data)
+    let root = document(mut stream)?
+    let id = ""
+    let method = ""
+    let params: Option<std.json.Cursor> = .None
+    let version = false
+    while true {
+        let .Some(entry) = root.next_field()? else { break }
+        let name = entry.key_str()?
+        if name == "id" && id == "" {
+            id = request_id(entry.value)?
+        } else if name == "method" && method == "" {
+            method = entry.value.as_str()?
+            if !ascii_name(method,64) { fail Malformed { at: 0 } }
+        } else if name == "params" && params.is_none() {
+            params = .Some(entry.value)
+        } else if name == "jsonrpc" && !version {
+            let spec = entry.value.as_str()?
+            if spec != "1.0" && spec != "2.0" { fail Malformed { at: 0 } }
+            version = true
+        } else { fail Malformed { at: 0 } }
+    }
+    if id == "" || method == "" { fail Malformed { at: 0 } }
+    let has_args = if params is .Some(v) { v.kind()? == .Array } else { false }
+    if !has_args && method == "mining.authorize" && s.login == "" {
+        counts.sessions.failed_authorizations += 1
+        counts.auth_failures.parameters += 1
+        s.auth_failed = true
+    }
+    let .Some(p) = params else { return reject(id, 20, "Missing parameters") }
+    if !has_args { return reject(id, 20, "Invalid parameters") }
+    try {
+        s.dispatch(id,method,p,cfg,hub,mut book,mut counts,now,wall_us)?
+    } catch { _ => reject(id,20,"Invalid parameters") }
+}
+
+priv fn Session.dispatch(mut s: Session, id: str, method: str, p: std.json.Cursor, cfg: Config, hub: Hub,
+        mut book: Book, mut counts: WorkerReport, now: u64, wall_us: u64) -> str needs { Native }
+        fails { std.json.Bad, Malformed } {
+    match method {
+        "mining.subscribe" => {
+            if s.subscribed { return reject(id, 20, "Already subscribed") }
+            let args = p
+            let agent = if args.next_elem()? is .Some(v) { optional_text(v)? } else { "" }
+            if !plain_text(agent,256) { return reject(id, 20, "Invalid user agent") }
+            // Some V1 miners send their previous session identifier here.
+            if args.next_elem()? is .Some(previous) {
+                if !plain_text(optional_text(previous)?,128) || args.next_elem()?.is_some() {
+                    return reject(id, 20, "Invalid subscription")
+                }
+            }
+            s.agent = agent
+            s.subscribed = true
+            let ex = hex32(s.extra1)
+            ok(id, "[[[\"mining.set_difficulty\",\"$ex\"],[\"mining.notify\",\"$ex\"]],\"$ex\",8]")
+        },
+        "mining.configure" => s.configure(id, p, book.roll_mask)?,
+        "mining.authorize" => {
+            let pending = s.login == ""
+            let issue = AuthIssue.Parameters
+            defer {
+                if pending {
+                    if s.login == "" {
+                        s.auth_failed = true
+                        counts.sessions.failed_authorizations += 1
+                        counts.auth_failures.record(issue)
+                    } else {
+                        s.awaiting_share = .Some(now)
+                        counts.first_shares.waiting += 1
+                        counts.sessions.authorized += 1
+                    }
+                }
+            }
+            s.authorize(id, p, cfg, hub, mut book, now, wall_us/1000000, mut issue)?
+        },
+        // The miner advertises support for future set_extranonce messages.
+        // We keep the session's assigned nonce unchanged for its lifetime.
+        "mining.extranonce.subscribe" => {
+            if !s.subscribed { return reject(id, 25, "Not subscribed") }
+            if !arity(p,0,0)? { return reject(id, 20, "Unexpected parameters") }
+            ok(id, "true")
+        },
+        "mining.suggest_difficulty" => {
+            if !arity(p,1,1)? { return reject(id, 20, "Expected one difficulty") }
+            let value = p.index(0)?
+            if value.kind()? != .Number { return reject(id, 20, "Expected numeric difficulty") }
+            let d = difficulty_units(std.text.from_utf8_slice(value.raw()?)?)
+            if d == "" || s.suggested { return reject(id, 20, "Invalid or repeated difficulty") }
+            s.units = at_least(d, cfg.minimum)
+            s.suggested = true
+            s.submits = 0
+            s.interval_ns = now
+            let reply = ok(id, "true")
+            if s.login != "" { reply.push(s.adjust(cfg, hub, mut book, now)) }
+            reply
+        },
+        "mining.submit" => {
+            if s.login == "" { return reject(id, 24, "Unauthorized") }
+            let issue = ShareIssue.Parameters
+            let verdict = try { s.validate(p, hub, cfg, book, now, wall_us, mut issue)? } catch { _ => Verdict.Invalid }
+            match verdict {
+                .Accepted => {
+                    counts.first_shares.accept(mut s,now)
+                    counts.accepted += 1
+                    ok(id, "true")
+                },
+                _ => {
+                    counts.rejected += 1
+                    let stale = verdict is .Stale || verdict is .UnknownJob || verdict is .ExpiredJob
+                    if stale { counts.stale += 1 }
+                    emit(hub, .Rejected { session: s.session_id.clone(), stale })
+                    match verdict {
+                        .UnknownJob => { counts.rejections.unknown_job += 1; reject(id, 21, "Unknown job") },
+                        .ExpiredJob => { counts.rejections.expired_job += 1; reject(id, 21, "Stale share (expired job)") },
+                        .Stale => { counts.rejections.stale_tip += 1; reject(id, 21, "Stale share (previous tip)") },
+                        .Duplicate => { counts.rejections.duplicate += 1; reject(id, 22, "Duplicate share") },
+                        .Low => { counts.rejections.low_difficulty += 1; reject(id, 23, "Low difficulty share") },
+                        _ => {
+                            counts.rejections.invalid += 1
+                            counts.invalid_shares.record(issue)
+                            reject(id, 20, "Invalid share")
+                        }
+                    }
+                }
+            }
+        },
+        _ => reject(id, 20, "Unsupported method")
+    }
+}

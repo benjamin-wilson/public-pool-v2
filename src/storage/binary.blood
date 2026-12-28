@@ -1,0 +1,124 @@
+namespace public_pool
+
+// PostgreSQL COPY BINARY. Each staging row uses a big-endian field count
+// and a signed four-byte length before each value. A null final column
+// means the miner's assigned difficulty equalled the credited work.
+// libpq's adapter supplies the stream header and trailer once per batch.
+// The durable format identifier changes if the field layout ever changes.
+const COPY_FORMAT: u64 = 2
+const WIDE_COPY_FORMAT: u64 = 3
+
+priv fn needs_wide(r: Share) -> bool {
+    less_micro("9223372036854775807",r.assigned.text) || less_micro("9223372036854775807",r.credited.text)
+}
+
+fn copy_format(rows: [Share]) -> u64 {
+    for r in rows { if needs_wide(r) { return WIDE_COPY_FORMAT } }
+    COPY_FORMAT
+}
+
+priv fn pg_null(mut bytes: std.bytes.Bytes) { bytes.push_u32_be(0xffffffff) }
+
+priv fn pg_text(mut bytes: std.bytes.Bytes, value: str) {
+    bytes.push_u32_be(value.len().to_u32())
+    bytes.push_str(value)
+}
+
+priv fn pg_word(mut bytes: std.bytes.Bytes, value: u64) {
+    bytes.push_u32_be(8)
+    bytes.push_u64_be(value)
+}
+
+priv fn pg_boolean(mut bytes: std.bytes.Bytes, value: bool) {
+    bytes.push_u32_be(1)
+    bytes.push_byte(if value { 1 } else { 0 })
+}
+
+priv fn pg_binary(mut bytes: std.bytes.Bytes, data: str, expected: u64) fails { Malformed } {
+    let decoded = [0u8; 32]
+    if std.enc.hex_decode(data,mut decoded)? != expected { fail Malformed { at: 0 } }
+    bytes.push_u32_be(expected.to_u32())
+    bytes.push_bytes(decoded[0..expected])
+}
+
+fn copy_rows(rows: [Share]) -> std.bytes.Bytes fails { Malformed } {
+    let extended = copy_format(rows) == WIDE_COPY_FORMAT
+    let b = std.bytes.Bytes.with_capacity(rows.len*320)
+    for r in rows {
+        let credit = r.credited.text
+        let assigned = r.assigned.text
+        if !valid_credit(r) { fail Malformed { at: 0 } }
+        if !r.actual.is_finite() || r.actual < 0.0 || r.at_us > 9223372036854775807 ||
+           r.miner.started > 9223372036854775807 || !plain_text(r.miner.worker,64) ||
+           !plain_text(r.miner.agent,256) || !plain_text(r.miner.address,90) ||
+           !ascii_name(r.miner.session,64) || !ascii_name(r.miner.extra1,8) ||
+           !ascii_name(r.job,41) || !ascii_name(r.template_id,64) { fail Malformed { at: 0 } }
+        let wide = extended && needs_wide(r)
+        b.push_u16_be(if extended { 21 } else { 19 })
+        pg_text(mut b, r.miner.address)
+        pg_text(mut b, r.miner.worker)
+        pg_text(mut b, r.miner.session)
+        pg_text(mut b, r.miner.extra1)
+        pg_text(mut b, r.miner.agent)
+        pg_boolean(mut b, r.miner.tls)
+        pg_word(mut b, r.miner.started)
+        pg_word(mut b, r.at_us)
+        pg_text(mut b, r.job)
+        pg_text(mut b, r.template_id)
+        if wide { pg_null(mut b) } else { pg_word(mut b,bounded_uint(credit,9223372036854775807)?) }
+        pg_word(mut b, r.actual.to_bits())
+        pg_binary(mut b, r.hash, 32)?
+        pg_binary(mut b, r.nonce, 4)?
+        pg_binary(mut b, r.extra2, 8)?
+        pg_binary(mut b, r.version, 4)?
+        pg_binary(mut b, r.ntime, 4)?
+        pg_boolean(mut b, r.candidate)
+        if !wide && credit == "0" { pg_word(mut b,bounded_uint(assigned,9223372036854775807)?) }
+        else { pg_null(mut b) }
+        if extended {
+            if wide { pg_text(mut b, credit) } else { pg_null(mut b) }
+            if wide && credit == "0" { pg_text(mut b, assigned) } else { pg_null(mut b) }
+        }
+    }
+    b
+}
+
+struct JournalBatch {
+    format: u64
+    origin: u64
+    sequence: u64
+    rows: std.bytes.Bytes
+    count: u64
+    blocks: bool
+    templates: bool
+    scores: bool
+}
+
+// v1 of SQLite persisted the shares inside the JSON envelope. Draining it
+// through the same typed staging table makes an in-place upgrade replayable.
+fn read_journal(data: str, move payload: std.bytes.Bytes) -> JournalBatch fails { std.json.Bad, Malformed } {
+    let cursor = std.json.Cursor.new(data)
+    let envelope = document(mut cursor)?
+    let blocks = envelope.field("blocks")?
+    let templates = envelope.field("templates")?
+    let has_blocks = blocks.next_elem()?.is_some()
+    let has_templates = templates.next_elem()?.is_some()
+    let count = 0u64
+    let origin = envelope.opt_u64("origin")? ?? 0
+    let sequence = envelope.opt_u64("sequence")? ?? 0
+    if (origin == 0) != (sequence == 0) || sequence > 9223372036854775807 { fail Malformed { at: 0 } }
+    let format = COPY_FORMAT
+    if envelope.opt_u64("copy")? is .Some(version) {
+        if version != 1 && version != COPY_FORMAT && version != WIDE_COPY_FORMAT { fail Malformed { at: 0 } }
+        format = version
+        count = envelope.field("count")?.as_u64()?
+    } else {
+        let shares = envelope.field("shares")?.decode<Vec<Share>>()?
+        format = copy_format(shares)
+        payload = copy_rows(shares)?
+        count = shares.len()
+    }
+    if (count == 0) != payload.is_empty() || count > payload.len()/72 { fail Malformed { at: 0 } }
+    let scores = (try envelope.field("scores")).is_ok()
+    JournalBatch { format, origin, sequence, rows: payload, count, templates: has_templates, blocks: has_blocks, scores }
+}

@@ -1,0 +1,160 @@
+namespace public_pool
+
+// A top 10 needs only ten address records. Once an address falls off the
+// board none of its earlier shares can qualify again, even after raw expiry.
+@derive(std.Json)
+struct BestShare {
+    address: str
+    hash: str
+    best: f64
+    device: str
+    at: u64
+}
+
+// A separate type makes accidental disclosure of a login or digest harder.
+@derive(std.Json)
+struct PublicScore {
+    rank: u64
+    best: f64
+    difficulty_micro: str
+    device: str
+    at: u64
+}
+
+struct HighScores {
+    rows: Vec<BestShare> = []
+    page: str = "[]"
+    changed: bool = false
+}
+
+// Do not expose arbitrary user-agent strings, firmware, serial numbers or
+// worker names on the home page. Keep only a short device family.
+priv fn score_device(agent: str) -> str {
+    let end = 0u64
+    while end < agent.len() {
+        let c = agent.byte(end)
+        if c == '/' || c == ' ' || c == ':' { break }
+        if end >= 24 || (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && c != '.' && c != '-' && c != '_' && c != '+') { return "" }
+        end += 1
+    }
+    let name = agent[0..end].clone()
+    if std.text.ascii_lower_str(name) == "bitaxe" { return "Bitaxe" }
+    name
+}
+
+priv fn score_address(address: str) -> str {
+    if address.starts_with("BC1") || address.starts_with("BCRT1") || address.starts_with("TB1") {
+        return std.text.ascii_lower_str(address)
+    }
+    address.clone()
+}
+
+// The consensus path supplies fixed-width lowercase hashes in display order.
+// Compare all 256 bits even when the floating point estimates coincide.
+// Older worker records may have only the historical floating point value.
+priv fn beats(hash: str, best: f64, old: BestShare) -> bool {
+    if hash != "" && old.hash != "" { return hash < old.hash }
+    best > old.best || (best == old.best && old.hash == "" && hash != "")
+}
+
+fn HighScores.offer(mut b: HighScores, address: str, hash: str, best: f64, agent: str, at: u64) {
+    if b.rows.len() == 10 && !beats(hash,best,b.rows[9]) { return }
+    if !ascii_name(address,90) || !best.is_finite() || best < 0.0 || at > 8640000000000 { return }
+    if hash != "" && ((try parse_hash(hash)).is_err() || hash != std.text.ascii_lower_str(hash)) { return }
+    let key = score_address(address)
+    for r in b.rows {
+        if r.address == key && !beats(hash,best,r) { return }
+    }
+    let updated = Vec.new<BestShare>()
+    let placed = false
+    let result = BestShare { address: key.clone(), hash: hash.clone(), best, device: score_device(agent), at }
+    for row in b.rows {
+        if row.address == key { continue }
+        if !placed && beats(hash,best,row) {
+            updated.push(result.clone())
+            placed = true
+        }
+        if updated.len() < 10 { updated.push(row.clone()) }
+    }
+    if !placed { updated.push(move result) }
+    b.rows = move updated
+    b.changed = true
+    b.page = ""
+}
+
+fn HighScores.record(mut b: HighScores, share: Share) {
+    if share.hash.len() == 64 {
+        b.offer(share.miner.address,share.hash,share.actual,share.miner.agent,share.at_us/1000000)
+    }
+}
+
+fn HighScores.render(mut b: HighScores) -> str {
+    if b.page.is_empty() {
+        let page = Vec.new<PublicScore>()
+        for row in b.rows {
+            let exact = ""
+            if (try parse_hash(row.hash)) is .Ok(digest) {
+                exact = measured_micro(reversed(digest)) ?? ""
+            }
+            page.push(PublicScore { rank: page.len()+1, best: row.best, difficulty_micro: exact,
+                device: row.device.clone(), at: row.at })
+        }
+        b.page = std.json.encode(page)
+    }
+    b.page.clone()
+}
+
+fn HighScores.snapshot(mut b: HighScores) -> str {
+    if !b.changed { return "" }
+    b.changed = false
+    std.json.encode(b.rows)
+}
+
+fn HighScores.merge(mut b: HighScores, data: str) {
+    if data.len() > 32768 { return }
+    let .Ok(rows) = try std.json.decode<Vec<BestShare>>(data) else { return }
+    if rows.len() > 20 { return }
+    for row in rows { b.offer(row.address,row.hash,row.best,row.device,row.at) }
+}
+
+// Seed pre-upgrade records once. Preserve the lifetime maximum even if
+// the raw share has already expired. The optional metadata lookup reads a
+// bounded prefix of the hash index, never a full raw-share history scan.
+const PREVIOUS_LOCAL_SCORES: str = r#"
+WITH leaders AS (
+    SELECT address,max(best) best FROM records
+    GROUP BY address ORDER BY best DESC,address LIMIT 20
+), recent AS MATERIALIZED (
+    SELECT hash,json_extract(data,'$.miner.address') address,
+           json_extract(data,'$.miner.agent') device,ts,json_extract(data,'$.actual') best
+    FROM accepted ORDER BY hash LIMIT 1024
+), winners AS (
+    SELECT address,min(hash) hash,device,ts,best FROM recent GROUP BY address
+)
+SELECT json_group_array(json_object('address',r.address,'best',r.best,
+       'hash',coalesce(w.hash,''),'at',coalesce(w.ts,0),'device',coalesce(w.device,'')))
+FROM leaders r LEFT JOIN winners w ON r.address=w.address AND w.best=r.best
+"#
+
+const PREVIOUS_SERVER_SCORES: str = r#"
+SELECT coalesce(json_agg(t),'[]') FROM (
+    SELECT a.address, max(r.best) AS best, '' AS hash, '' AS device, 0 AS at
+    FROM pp_records r JOIN pp_workers w ON r.worker_id=w.id
+    JOIN pp_addresses a ON w.address_id=a.id
+    GROUP BY a.address ORDER BY best DESC,a.address LIMIT 20
+) t
+"#
+
+fn restore_scores(db: u64, hub: Hub, remote: bool, server: bool) needs { Native } {
+    let sql = if remote { "SELECT data FROM pp_high_scores WHERE id=1" }
+        else { "SELECT data FROM high_scores WHERE id=1" }
+    let saved = scalar(db,sql,.None) ?? ""
+    if saved == "" && (remote || !server) {
+        let previous = if remote { PREVIOUS_SERVER_SCORES } else { PREVIOUS_LOCAL_SCORES }
+        saved = scalar(db,previous,.None) ?? ""
+    }
+    if saved != "" {
+        hub.high_scores.with { mut b => b.merge(saved) }
+    }
+}

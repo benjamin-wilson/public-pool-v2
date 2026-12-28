@@ -1,0 +1,188 @@
+namespace public_pool
+
+// The operator's offline verifier reads a single consistent database snapshot.
+// Keyset pagination bounds memory even for many sessions under one address.
+@derive(std.Json)
+struct AuditFilter {
+    address: str = ""
+    worker: str = ""
+    session: str = ""
+    start: u64 = 0
+    end: u64 = 4294967296
+    cursor_us: u64 = 0
+    cursor_hash: str = ""
+    show_shares: bool = false
+}
+
+@derive(std.Json)
+struct Recipe {
+    id: str
+    height: u64
+    prev: str
+    bits: u32
+    reward: u64
+    first: str
+    branch: Vec<str>
+    commitment: str
+    bps: u64
+    fee: str
+}
+
+@derive(std.Json)
+struct AuditRecord { share: Share, recipe: Recipe }
+
+const AUDIT_LOCAL: str = r#"
+WITH window AS (
+    SELECT ts,hash,data FROM accepted
+    WHERE json_extract(data,'$.miner.address')=json_extract(?1,'$.address')
+      AND ts>=json_extract(?1,'$.start') AND ts<json_extract(?1,'$.end')
+      AND (ts,hash)>(json_extract(?1,'$.cursor_us')/1000000,json_extract(?1,'$.cursor_hash'))
+      AND (json_extract(?1,'$.worker')='' OR json_extract(data,'$.miner.worker')=json_extract(?1,'$.worker'))
+      AND (json_extract(?1,'$.session')='' OR json_extract(data,'$.miner.session')=json_extract(?1,'$.session'))
+    ORDER BY ts,hash LIMIT 512
+)
+SELECT json_group_array(json_object('share',json(w.data),'recipe',json(t.data)))
+FROM window w LEFT JOIN templates t ON t.id=json_extract(w.data,'$.template_id')
+"#
+
+// Filter on the compressed segment key before reading any session metadata.
+// Matching just an address joined to the raw table can decompress every
+// worker for the entire requested time range.
+const AUDIT_PG: str = r#"
+WITH params AS (SELECT $1::jsonb f), work AS (
+    SELECT s.*
+    FROM pp_all_shares s
+    CROSS JOIN params
+    WHERE s.worker_id=ANY(ARRAY(
+            SELECT w.id FROM pp_workers w JOIN pp_addresses a ON w.address_id=a.id
+            WHERE a.address=f->>'address' AND ((f->>'worker')='' OR w.name=f->>'worker')
+              AND ((f->>'session')='' OR w.id=(SELECT worker_id FROM pp_sessions WHERE session=f->>'session'))))
+       AND ((f->>'session')='' OR s.session_id=(SELECT id FROM pp_sessions WHERE session=f->>'session'))
+       AND s.accepted_at>=to_timestamp((f->>'start')::bigint)
+       AND s.accepted_at<to_timestamp((f->>'end')::bigint)
+       AND s.accepted_at>=to_timestamp((f->>'cursor_us')::bigint/1000000)
+       AND (s.accepted_at,s.hash)>(to_timestamp((f->>'cursor_us')::bigint/1000000)
+               + ((f->>'cursor_us')::bigint%1000000)*interval '1 microsecond',decode(f->>'cursor_hash','hex'))
+    ORDER BY s.accepted_at,s.hash LIMIT 512
+), page AS (
+    SELECT s.*,m.name,m.address,m.extra1,m.session,m.agent,m.tls,m.started
+    FROM work s LEFT JOIN LATERAL (
+        SELECT w.name,a.address,x.extra1,x.session,x.agent,x.tls,x.started
+        FROM pp_sessions x JOIN pp_workers w ON w.id=x.worker_id
+        JOIN pp_addresses a ON a.id=w.address_id
+        WHERE x.id=s.session_id AND w.id=s.worker_id AND a.id=s.address_id
+        LIMIT 1
+    ) m ON true
+)
+SELECT coalesce(json_agg(json_build_object('recipe',t.recipe,'share',
+    json_build_object('at_us',(extract(epoch FROM p.accepted_at)*1000000)::bigint,
+        'miner',json_build_object('worker',p.name,'session',p.session,'address',p.address,
+            'extra1',p.extra1,'agent',p.agent,'started',p.started,'tls',p.tls),
+        'job',p.job,'template_id',p.template_id,'credited',p.credited,'actual',p.actual,
+        'assigned',coalesce(p.assigned,p.credited),
+        'hash',encode(p.hash,'hex'),'nonce',encode(p.nonce,'hex'),'extra2',encode(p.extra2,'hex'),
+        'version',encode(p.version,'hex'),'ntime',encode(p.ntime,'hex'),'candidate',p.candidate))
+    ORDER BY p.accepted_at,p.hash)::text,'[]')
+FROM page p LEFT JOIN LATERAL (SELECT recipe FROM pp_templates WHERE id=p.template_id LIMIT 1) t ON true
+"#
+
+fn verify_header(row: AuditRecord, script: [u8]) -> Vec<u8> needs { Native } fails { Malformed } {
+    let r = row.recipe
+    let s = row.share
+    let assigned = if s.assigned.text == "0" { s.credited.text.clone() } else { s.assigned.text.clone() }
+    if r.id != s.template_id || !ascii_name(r.id,64) || !ascii_name(s.job,41) ||
+            !ascii_name(s.miner.session,64) || !plain_text(s.miner.worker,64) || !plain_text(s.miner.agent,256) ||
+            r.bps >= 10000 || r.branch.len() > 32 || r.height > 0x7fffffff ||
+            r.first.len() < 84 || r.first.len() > 284 || r.fee.len() > 84 ||
+            (r.bps != 0 && r.fee.is_empty()) || (r.commitment.len() != 0 && r.commitment.len() != 76) ||
+            s.extra2.len() != 16 || s.hash.len() != 64 || !s.actual.is_finite() || s.actual < 0.0 ||
+            !valid_credit(s) || !valid_micro(assigned) || r.reward > 2100000000000000 { fail Malformed { at: 0 } }
+    let branch = Vec.new<[u8;32]>()
+    for item in r.branch { branch.push(parse_hash(item)?) }
+    let fee = Fee { bps: r.bps, script: std.enc.hex_decode_vec(r.fee)? }
+    let extra2 = [0u8;8]
+    if std.enc.hex_decode(s.extra2,mut extra2)? != 8 { fail Malformed { at: 0 } }
+    let proof = Proof { extra1: parse_word(s.miner.extra1)?, extra2, time: parse_word(s.ntime)?,
+        nonce: parse_word(s.nonce)?, version: parse_word(s.version)? }
+    let w = Work { generation: 0, height: r.height, prev: parse_hash(r.prev)?, target: compact_target(r.bits)?,
+        version: proof.version, required_bits: 0, bits: r.bits, timestamp: proof.time, mintime: 0,
+        reward: r.reward, commitment: std.enc.hex_decode_vec(r.commitment)?, branch,
+        coinbase1: std.enc.hex_decode_vec(r.first)?, notify_head: "", notify_tail: "" }
+    let h = header(w,coinbase_suffix(w,script,fee),proof)
+    let digest = hash256(h)
+    let at_difficulty = meets(digest,assigned_target(assigned)?)
+    if std.enc.hex_32(reversed(digest)) != s.hash || meets(digest,w.target) != s.candidate ||
+            (!s.candidate && !at_difficulty) || s.credited.text != (if at_difficulty { assigned } else { "0" }) {
+        fail Malformed { at: 0 }
+    }
+    h
+}
+
+priv fn audit_records(cfg: Config, move query: AuditFilter) needs { Native, std.sys.Stdio }
+    fails { DbError, Invalid, std.json.Bad, Malformed, std.sys.IoError } {
+    if query.start >= query.end || query.end > 4294967296 {
+        fail Invalid { message: "Expected an increasing range of Unix seconds" }
+    }
+    if !plain_text(query.worker,64) || (query.session != "" && !ascii_name(query.session,64)) {
+        fail Invalid { message: "Invalid worker or session filter" }
+    }
+    let .Ok(script) = try payment_script(query.address,cfg.network) else {
+        fail Invalid { message: "Supply a valid login address on the configured network" }
+    }
+    if !cfg.server && cfg.raw_days == 0 {
+        fail Invalid { message: "Raw share history is disabled in this standalone configuration" }
+    }
+    if cfg.server && Native.pq_init() != 1 { fail Invalid { message: "Server audits require libpq" } }
+    let db = if cfg.server { Native.db_open(cfg.postgres,2) } else { Native.db_open(cfg.database,0) }
+    if db == 0 { fail DbError {} }
+    defer Native.db_close(db)
+    if cfg.server {
+        execute(db,"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout='30s'")?
+        if scalar(db,"SELECT network FROM pp_deployment WHERE version=1",.None)? != cfg.network { fail DbError {} }
+    } else {
+        execute(db,"BEGIN")?
+        if scalar(db,"SELECT name FROM deployment",.None)? != "${cfg.network}/false" { fail DbError {} }
+    }
+    let count = 0u64
+    let total = std.bigint.BigInt.from_u64(0)
+    let sql = if cfg.server { AUDIT_PG } else { AUDIT_LOCAL }
+    while true {
+        if Native.stopping() != 0 { fail Invalid { message: "Audit interrupted" } }
+        let data = scalar(db,sql,.Some(std.json.encode(query)))?
+        let page = std.json.decode<Vec<AuditRecord>>(data)?
+        for row in page {
+            let s = row.share
+            if s.miner.address != query.address || s.at_us/1000000 < query.start || s.at_us/1000000 >= query.end ||
+                (query.worker != "" && query.worker != s.miner.worker) ||
+                (query.session != "" && query.session != s.miner.session) {
+                fail Malformed { at: 0 }
+            }
+            let h = verify_header(row,script)?
+            query.cursor_hash = s.hash.clone()
+            query.cursor_us = s.at_us
+            count += 1
+            total = total.add(std.bigint.BigInt.parse(s.credited.text)?)
+            if query.show_shares {
+                let actual_micro = measured_micro(reversed(parse_hash(s.hash)?))?
+                let assigned_micro = if s.assigned.text == "0" { s.credited.text.clone() } else { s.assigned.text.clone() }
+                // Preserve the original numeric record while making the
+                // full values available to JSON clients using binary64.
+                std.sys.Stdio.write_out("{\"header\":\"${std.enc.hex_str(h)}\",\"assigned_micro\":\"$assigned_micro\",\"credited_micro\":\"${s.credited.text}\",\"actual_micro\":\"$actual_micro\",\"share\":${std.json.encode(s)}}\n")?
+            }
+        }
+        if page.len() < 512 { break }
+    }
+    execute(db,"COMMIT")?
+    std.sys.Stdio.write_out("{\"verified\":$count,\"credited_micro\":\"${total.to_str()}\"}\n")?
+}
+
+fn audit(cfg: Config, move query: AuditFilter) -> u8 needs { Native, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError } {
+    try { audit_records(cfg,move query)? } catch {
+        DbError {} => { std.sys.Stdio.eprintln("Cannot read history for this deployment"); return 1 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Missing or malformed archived work"); return 1 },
+        Malformed { .. } => { std.sys.Stdio.eprintln("Archived work failed header or target verification"); return 1 },
+        _ => ?
+    }
+    0
+}

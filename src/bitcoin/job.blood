@@ -1,0 +1,128 @@
+namespace public_pool
+
+struct Fee {
+    bps: u64 = 0
+    script: Vec<u8> = []
+}
+
+fn coinbase_prefix(height: u64, run_id: u64, generation: u64) -> Vec<u8> {
+    let first = std.bytes.Bytes.with_capacity(88)
+    first.push_u32_le(2)
+    first.push_byte(1)
+    first.push_bytes([0u8; 32])
+    first.push_u32_le(0xffffffff)
+    let prefix = script_height(height)
+    let tag = "Public-Pool"
+    // A fresh generation always has a distinct header search space, even
+    // when a refresh keeps every transaction, output and timestamp. Push
+    // the tag and extranonces as data so arbitrary bytes are never opcodes.
+    let size = tag.len() + 8 + 8 + 4 + 8
+    compact_size(mut first, prefix.len() + 1 + size)
+    first.push_bytes(prefix)
+    first.push_byte(size.to_u8())
+    first.push_str(tag)
+    first.push_u64_be(run_id)
+    first.push_u64_be(generation)
+    std.bytes.Bytes.into_vec(move first)
+}
+
+test "the coinbase binds each generation and process with a bounded data push" {
+    for height in [1u64,17,8388608,2147483647] {
+        let a = coinbase_prefix(height, 100, 7)
+        let b = coinbase_prefix(height, 100, 8)
+        let c = coinbase_prefix(height, 101, 7)
+        assert a != b && a != c && b != c
+        let offset = 42 + script_height(height).len()
+        // Preserve the exact ASCII identifier used by the original V1 pool.
+        assert std.enc.hex_str(a.view_of()[offset+1..offset+12]) == "5075626c69632d506f6f6c"
+        assert a[41].to_u64() == a.len()+12-42 && a[41] <= 100
+        assert a[offset].to_u64() == a.len()+12-offset-1 && a[offset] < 76
+    }
+}
+
+priv fn tx_output(mut b: std.bytes.Bytes, sats: u64, script: [u8]) {
+    b.push_u64_le(sats)
+    compact_size(mut b, script.len)
+    b.push_bytes(script)
+}
+
+fn operator_sats(reward: u64, bps: u64) -> u64 requires bps < 10000 {
+    (reward / 10000) * bps + (reward % 10000) * bps / 10000
+}
+
+fn coinbase_suffix(w: Work, script: [u8], fee: Fee) -> Vec<u8> needs {} {
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_u32_le(0xffffffff)
+    let sats = operator_sats(w.reward, fee.bps)
+    let outputs = 1u8
+    if sats != 0 { outputs += 1 }
+    if !w.commitment.is_empty() { outputs += 1 }
+    b.push_byte(outputs)
+    tx_output(mut b, w.reward - sats, script)
+    if sats != 0 { tx_output(mut b, sats, fee.script) }
+    if !w.commitment.is_empty() { tx_output(mut b, 0, w.commitment) }
+    b.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+struct Proof {
+    extra1: u32
+    extra2: [u8; 8]
+    time: u32
+    nonce: u32
+    version: u32
+}
+
+fn build_coinbase(w: Work, suffix: [u8], proof: Proof, witness: bool) -> Vec<u8> {
+    let tx = std.bytes.Bytes.with_capacity(256)
+    let segwit = witness && !w.commitment.is_empty()
+    tx.push_bytes(w.coinbase1.view_of()[0..4])
+    if segwit { tx.push_bytes([0, 1]) }
+    tx.push_bytes(w.coinbase1.view_of()[4..w.coinbase1.len()])
+    tx.push_u32_be(proof.extra1)
+    tx.push_bytes(proof.extra2)
+    tx.push_bytes(suffix[0..suffix.len-4])
+    if segwit {
+        tx.push_bytes([1, 32])
+        tx.push_bytes([0u8; 32])
+    }
+    tx.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move tx)
+}
+
+fn coinbase_root(w: Work, suffix: [u8], proof: Proof) -> [u8;32] needs { Native } {
+    let root = hash256(build_coinbase(w, suffix, proof, false))
+    for sibling in w.branch { root = hash_pair(root, sibling) }
+    root
+}
+
+fn header(w: Work, suffix: [u8], proof: Proof) -> Vec<u8> needs { Native } {
+    let root = coinbase_root(w,suffix,proof)
+    let h = std.bytes.Bytes.with_capacity(80)
+    h.push_u32_le(proof.version)
+    h.push_bytes(w.prev)
+    h.push_bytes(root)
+    h.push_u32_le(proof.time)
+    h.push_u32_le(w.bits)
+    h.push_u32_le(proof.nonce)
+    std.bytes.Bytes.into_vec(move h)
+}
+
+fn serialize_block(t: Template, block_header: [u8], coinbase: [u8]) -> str {
+    assemble_block(t.count,t.transactions,block_header,coinbase)
+}
+
+fn assemble_block(count: u64, transactions: str, block_header: [u8], coinbase: [u8]) -> str {
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_bytes(block_header)
+    compact_size(mut prefix, count)
+    prefix.push_bytes(coinbase)
+    let result = std.enc.hex_str(prefix)
+    result.push(transactions)
+    result
+}
+
+test "integer operator fee rounds down and never overflows" {
+    assert operator_sats(10001, 150) == 150
+    assert operator_sats(2100000000000000, 9999) == 2099790000000000
+}

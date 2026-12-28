@@ -1,0 +1,329 @@
+namespace public_pool
+
+@derive(std.Json)
+struct PoolView {
+    version: str
+    instance: str
+    stratum_endpoint: str
+    tls_endpoint: str
+    sv2_endpoint: str
+    sv2_port: u16
+    sv2_host: str
+    sv2_authority: str
+    profile: str
+    network: str
+    online: bool
+    ipc_enabled: bool
+    longpoll_enabled: bool
+    ipc_online: bool
+    ipc_notifications: u64
+    connected: u64
+    miners: u64
+    hashrate: f64
+    hashrate_window_seconds: u64
+    hashrate_60s: f64
+    accepted: u64
+    rejected: u64
+    stale: u64
+    best: f64
+    fee_bps: u64
+    fee_address: str
+    stratum_port: u16
+    tls_port: u16
+    stratum_host: str
+    tls_host: str
+    storage_ok: bool
+    missed_events: u64
+    missed_shares: u64
+    queued_candidates: u64
+    dispatch_errors: u64
+    missed_block_writes: u64
+    retry_bytes: u64
+    local_ok: bool
+    postgres_ok: bool
+    queued_events: u64
+    queued_writes: u64
+    journal_batches: u64
+    journal_shares: u64
+    uptime: u64
+}
+
+fn port_number(text: str) -> u16 {
+    if text.len() > 80 { return 0 }
+    let .Ok(colon) = try text.rfind(":") else { return 0 }
+    if text.len()-colon > 6 || (bounded_uint(text[colon+1..text.len()],65535) ?? 0) == 0 { return 0 }
+    let .Ok(addr) = try std.sys.SocketAddr.parse(text) else { return 0 }
+    addr.port()
+}
+
+// A local dashboard can live on loopback while miners use the LAN.
+fn local_miner_host(web: str, listener: str) -> str {
+    if !(web.starts_with("127.") || web.starts_with("[::1]:")) ||
+       listener == "" || listener.starts_with("0.0.0.0:") || listener.starts_with("[::]:") { return "" }
+    let end = listener.len()
+    while end > 0 {
+        end -= 1
+        if listener.byte(end) == 58 { return listener[0..end].clone() }
+    }
+    ""
+}
+
+test "a local dashboard shows the selected miner interface" {
+    assert local_miner_host("127.0.0.1:8080","192.168.0.2:3333") == "192.168.0.2"
+    assert local_miner_host("[::1]:8080","[fd00::1]:3334") == "[fd00::1]"
+    assert local_miner_host("127.0.0.1:8080","0.0.0.0:3333") == ""
+    assert local_miner_host("0.0.0.0:8080","192.168.0.2:3333") == ""
+}
+
+fn pool_view(cfg: Config, hub: Hub, now: u64, uptime: u64) -> PoolView {
+    hub.live.with { mut l =>
+        PoolView { version: VERSION, instance: cfg.instance.clone(), stratum_endpoint: cfg.stratum_endpoint.clone(),
+            tls_endpoint: cfg.tls_endpoint.clone(),
+            sv2_endpoint: cfg.sv2_endpoint.clone(), sv2_port: port_number(cfg.sv2_listen),
+            sv2_host: local_miner_host(cfg.web,cfg.sv2_listen), sv2_authority: cfg.sv2_pubkey.clone(),
+            profile: if cfg.server { "server" } else { "standalone" },
+            network: cfg.network.clone(), online: hub.online.load(.Acquire),
+            ipc_enabled: cfg.ipc != "", ipc_online: hub.ipc_online.load(.Acquire), longpoll_enabled: cfg.longpoll_enabled,
+            ipc_notifications: hub.ipc_notifications.load(.Relaxed),
+            connected: l.sessions.len(), miners: l.addresses.len(), hashrate: l.pool.rate(now),
+            hashrate_window_seconds: 300+now%60, hashrate_60s: l.recent.rate(now),
+            accepted: l.pool.accepted, rejected: l.pool.rejected, stale: l.pool.stale, best: l.pool.best,
+            fee_bps: cfg.fee.bps, fee_address: cfg.fee_address.clone(), stratum_port: port_number(cfg.listen),
+            tls_port: port_number(cfg.tls_listen),
+            stratum_host: local_miner_host(cfg.web,cfg.listen), tls_host: local_miner_host(cfg.web,cfg.tls_listen),
+            storage_ok: hub.local_ok.load(.Acquire) && (!cfg.server || hub.pg_ok.load(.Acquire)),
+            local_ok: hub.local_ok.load(.Acquire), postgres_ok: hub.pg_ok.load(.Acquire),
+            missed_events: hub.missed.load(.Relaxed), missed_shares: hub.missed_shares.load(.Relaxed),
+            queued_candidates: hub.candidates.len(), dispatch_errors: hub.dispatch_errors.load(.Relaxed),
+            missed_block_writes: hub.missed_block_writes.load(.Relaxed), retry_bytes: hub.retry_bytes.load(.Relaxed),
+            queued_events: hub.events.len(), queued_writes: hub.persist.len(),
+            journal_batches: hub.journal_batches.load(.Relaxed), journal_shares: hub.journal_shares.load(.Relaxed),
+            uptime }
+    }
+}
+
+@derive(std.Json)
+struct NetworkView {
+    bits: str, target: str, difficulty_micro: str,
+    generation: u64, height: u64, prevhash: str, difficulty: f64, reward: u64,
+    transactions: u64, published_us: u64, template_age: u64, build_us: u64, rpc_us: u64,
+    source: str
+}
+
+fn network_view(hub: Hub, ns: u64) -> str {
+    let snapshot = hub.archive.with { mut a =>
+        if a.items.is_empty() { return Option.None }
+        let t = a.items[a.items.len()-1]
+        let published = t.work.published_ns
+        Option.Some((t.work.target,NetworkView {
+            bits: hex32(t.work.bits), target: std.enc.hex_32(reversed(t.work.target)),
+            difficulty_micro: "",
+            generation: t.work.generation, height: t.work.height, prevhash: std.enc.hex_32(reversed(t.work.prev)),
+            difficulty: difficulty(t.work.target), reward: t.work.reward, transactions: t.count-1,
+            source: a.source.clone(),
+            published_us: a.published_us, template_age: (std.num.max(ns,published)-published)/SECOND, build_us: a.build_us, rpc_us: a.rpc_us
+        }))
+    }
+    let .Some((target,view)) = move snapshot else { return "null" }
+    view.difficulty_micro = measured_micro(target) ?? ""
+    std.json.encode(view)
+}
+
+@derive(std.Json)
+struct WorkerView {
+    worker: str, session: str, agent: str, tls: bool, protocol: str, connected_at: u64,
+    hashrate: f64, accepted: u64, rejected: u64, stale: u64,
+    best: f64, difficulty: std.json.Number, difficulty_micro: str, last_share: u64
+}
+
+@derive(std.Json)
+struct MinerView {
+    address: str, connected: u64, hashrate: f64, best: f64, accepted: u64,
+    rejected: u64, stale: u64, workers: Vec<WorkerView>
+}
+
+fn miner_view(hub: Hub, address: str, now: u64, offset: u64) -> MinerView {
+    hub.live.with { mut live =>
+        let result = MinerView { address: address.clone(), connected: 0, hashrate: 0.0,
+            best: 0.0, accepted: 0, rejected: 0, stale: 0, workers: [] }
+        if live.addresses.get_view(address) is .Some(ids) {
+            for id in ids {
+                let .Some(s) = live.sessions.get_view(id) else { continue }
+                let rate = s.totals.rate(now)
+                if result.connected >= offset && result.workers.len() < 250 {
+                    result.workers.push(WorkerView { worker: s.miner.worker.clone(), session: id.clone(),
+                        protocol: if id.starts_with("sv2e-") { "sv2-extended" }
+                            else if id.starts_with("sv2s-") { "sv2-standard" } else { "v1" },
+                        agent: s.miner.agent.clone(), tls: s.miner.tls, connected_at: s.miner.started,
+                        hashrate: rate, accepted: s.totals.accepted, rejected: s.totals.rejected,
+                        stale: s.totals.stale, best: s.totals.best, difficulty_micro: s.assigned.clone(),
+                        difficulty: std.json.Number { text: decimal_difficulty(s.assigned) },
+                        last_share: s.totals.last_share })
+                }
+                result.connected += 1
+                result.hashrate += rate
+                result.best = std.num.max(result.best, s.totals.best)
+                result.accepted += s.totals.accepted
+                result.rejected += s.totals.rejected
+                result.stale += s.totals.stale
+            }
+        }
+        result
+    }
+}
+
+@derive(std.Json)
+struct Diagnostics {
+    sv2: Sv2Counts = Sv2Counts {}
+    sv2_capacity: u64 = 0
+    auth_failures: AuthFailures = AuthFailures {}
+    login_timeouts: LoginTimeouts = LoginTimeouts {}
+    invalid_shares: InvalidShares = InvalidShares {}
+    first_shares: FirstShares = FirstShares {}
+    rejections: Rejections = Rejections {}
+    sessions: SessionCounts = SessionCounts {}
+    refusals: Refusals
+    admitting: bool
+    returning: bool
+    return_available: bool
+    binary_pending: u64
+    binary_retries: u64
+    binary_recovered: u64
+    binary_active: u64
+    binary_total: u64
+    binary_failures: u64
+    active: u64
+    capacity: u64
+    workers_reporting: u64 = 0
+    generation: u64, sent: u64, first_us: u64, last_us: u64, p50_us: u64,
+    p95_us: u64, p99_us: u64, p999_us: u64, dropped: u64, connections: Vec<u64>
+}
+
+// 500 microsecond buckets for completed writes. The final bucket is
+// unbounded, so report the actual last write for percentiles falling in it.
+fn percentile(bins: [u64;512], count: u64, p: u64, last: u64) -> u64 {
+    if count == 0 { return 0 }
+    let sum = 0u64
+    for i in 0..511 {
+        sum += bins[i]
+        if sum*1000 >= count*p { return std.num.min(last, (i+1)*500) }
+    }
+    last
+}
+
+fn diagnostics(cfg: Config, hub: Hub) -> Diagnostics {
+    let generation = hub.generation.load(.Acquire)
+    let d = Diagnostics { generation, sent: 0, first_us: 0, last_us: 0, p50_us: 0, p95_us: 0, p99_us: 0, p999_us: 0,
+        sv2_capacity: if cfg.sv2_listen.is_empty() { 0 } else { cfg.sv2_limit },
+        dropped: 0, connections: [], active: hub.active.load(.Relaxed), capacity: cfg.limit, refusals: refusals(hub),
+        admitting: can_admit(cfg,hub), returning: hub.returning_lanes.load(.Acquire) != 0,
+        return_available: cfg.binary_upstream != "" && hub.return_before.load(.Acquire) == 0,
+        binary_pending: hub.binary_pending.load(.Relaxed), binary_retries: hub.binary_retries.load(.Relaxed),
+        binary_recovered: hub.binary_recovered.load(.Relaxed),
+        binary_active: hub.binary_active.load(.Relaxed), binary_total: hub.binary_total.load(.Relaxed),
+        binary_failures: hub.binary_failures.load(.Relaxed) }
+    let bins = [0u64;512]
+    for i in 0..hub.lanes.len_linear() {
+        let report = hub.lanes[i].report.with { mut r => r.clone() }
+        d.connections.push(report.connections)
+        d.dropped += report.dropped
+        d.rejections.add(report.rejections)
+        d.sessions.add(report.sessions)
+        d.sv2.add(report.sv2)
+        d.auth_failures.add(report.auth_failures)
+        d.login_timeouts.add(report.login_timeouts)
+        d.invalid_shares.add(report.invalid_shares)
+        d.first_shares.add(report.first_shares)
+        if report.generation != generation || generation == 0 { continue }
+        d.sv2.last_sent += report.sv2.last_sent
+        d.sv2.last_us = std.num.max(d.sv2.last_us,report.sv2.last_us)
+        d.workers_reporting += 1
+        if report.sent == 0 { continue }
+        if d.sent == 0 || report.first_us < d.first_us { d.first_us = report.first_us }
+        d.sent += report.sent
+        d.last_us = std.num.max(report.last_us,d.last_us)
+        for j in 0..512 { bins[j] += report.delays[j].to_u64() }
+    }
+    d.p50_us = percentile(bins,d.sent,500,d.last_us)
+    d.p95_us = percentile(bins,d.sent,950,d.last_us)
+    d.p99_us = percentile(bins,d.sent,990,d.last_us)
+    d.p999_us = percentile(bins,d.sent,999,d.last_us)
+    d
+}
+
+priv fn share_metrics(mut out: str, prefix: str, rejections: Rejections, invalid_shares: InvalidShares) {
+    out.push("${prefix}rejections_total{reason=\"unknown_job\"} ${rejections.unknown_job}\n")
+    out.push("${prefix}rejections_total{reason=\"expired_job\"} ${rejections.expired_job}\n")
+    out.push("${prefix}rejections_total{reason=\"stale_tip\"} ${rejections.stale_tip}\n")
+    out.push("${prefix}rejections_total{reason=\"duplicate\"} ${rejections.duplicate}\n")
+    out.push("${prefix}rejections_total{reason=\"low_difficulty\"} ${rejections.low_difficulty}\n")
+    out.push("${prefix}rejections_total{reason=\"invalid\"} ${rejections.invalid}\n")
+    out.push("${prefix}invalid_shares_total{reason=\"parameters\"} ${invalid_shares.parameters}\n")
+    out.push("${prefix}invalid_shares_total{reason=\"login\"} ${invalid_shares.login}\n")
+    out.push("${prefix}invalid_shares_total{reason=\"job_id\"} ${invalid_shares.job_id}\n")
+    out.push("${prefix}invalid_shares_total{reason=\"extranonce\"} ${invalid_shares.extranonce}\n")
+    out.push("${prefix}invalid_shares_total{reason=\"ntime\"} ${invalid_shares.ntime}\n")
+    out.push("${prefix}invalid_shares_total{reason=\"nonce\"} ${invalid_shares.nonce}\n")
+    out.push("${prefix}invalid_shares_total{reason=\"version\"} ${invalid_shares.version}\n")
+    out.push("${prefix}invalid_shares_total{reason=\"history_limit\"} ${invalid_shares.history_limit}\n")
+    out.push("${prefix}invalid_shares_total{reason=\"internal\"} ${invalid_shares.internal}\n")
+}
+
+fn metrics(cfg: Config, hub: Hub, now: u64, uptime: u64) -> str {
+    let p = pool_view(cfg,hub,now,uptime)
+    let d = diagnostics(cfg,hub)
+    let out = "public_pool_connected ${p.connected}\npublic_pool_hashrate ${p.hashrate}\npublic_pool_accepted_total ${p.accepted}\npublic_pool_rejected_total ${p.rejected}\npublic_pool_stale_total ${p.stale}\npublic_pool_dropped_total ${d.dropped}\npublic_pool_dropped_events_total ${p.missed_events}\npublic_pool_unsaved_shares_total ${p.missed_shares}\npublic_pool_queued_candidates ${p.queued_candidates}\npublic_pool_dispatch_errors_total ${p.dispatch_errors}\npublic_pool_missed_block_writes_total ${p.missed_block_writes}\npublic_pool_retry_bytes ${p.retry_bytes}\npublic_pool_queued_events ${p.queued_events}\npublic_pool_queued_writes ${p.queued_writes}\npublic_pool_journal_batches ${p.journal_batches}\npublic_pool_journal_shares ${p.journal_shares}\npublic_pool_notification_writes ${d.sent}\npublic_pool_notification_first_us ${d.first_us}\npublic_pool_notification_p99_us ${d.p99_us}\npublic_pool_notification_last_us ${d.last_us}\npublic_pool_storage_ok ${if p.storage_ok { 1u64 } else { 0u64 }}\npublic_pool_ipc_enabled ${if p.ipc_enabled { 1u64 } else { 0u64 }}\npublic_pool_ipc_online ${if p.ipc_online { 1u64 } else { 0u64 }}\npublic_pool_ipc_notifications_total ${p.ipc_notifications}\npublic_pool_ready ${if p.online { 1u64 } else { 0u64 }}\n"
+    out.push("public_pool_hashrate_60s ${p.hashrate_60s}\npublic_pool_hashrate_window_seconds ${p.hashrate_window_seconds}\n")
+    out.push("public_pool_active_sockets ${d.active}\npublic_pool_capacity ${d.capacity}\npublic_pool_admitting ${if d.admitting { 1u64 } else { 0u64 }}\n")
+    out.push("public_pool_sv2_capacity ${d.sv2_capacity}\npublic_pool_sv2_sockets ${d.sv2.sockets}\n")
+    out.push("public_pool_sv2_standard_channels ${d.sv2.standard}\npublic_pool_sv2_extended_channels ${d.sv2.extended}\n")
+    out.push("public_pool_sv2_handshakes_total ${d.sv2.handshakes}\npublic_pool_sv2_channels_opened_total ${d.sv2.opened}\n")
+    out.push("public_pool_sv2_setup_errors_total ${d.sv2.setup_errors}\npublic_pool_sv2_protocol_errors_total ${d.sv2.protocol_errors}\n")
+    out.push("public_pool_sv2_channel_errors_total ${d.sv2.channel_errors}\npublic_pool_sv2_timeouts_total ${d.sv2.timed_out}\n")
+    out.push("public_pool_sv2_accepted_total ${d.sv2.accepted}\npublic_pool_sv2_rejected_total ${d.sv2.rejected}\n")
+    out.push("public_pool_sv2_stale_total ${d.sv2.stale}\npublic_pool_sv2_jobs_total ${d.sv2.jobs}\n")
+    out.push("public_pool_sv2_notification_writes ${d.sv2.last_sent}\npublic_pool_sv2_notification_last_us ${d.sv2.last_us}\n")
+    share_metrics(mut out,"public_pool_",d.rejections,d.invalid_shares)
+    share_metrics(mut out,"public_pool_sv2_",d.sv2.rejections,d.sv2.invalid_shares)
+    out.push("public_pool_refusals_total{reason=\"capacity\"} ${d.refusals.capacity}\n")
+    out.push("public_pool_refusals_total{reason=\"offline\"} ${d.refusals.offline}\n")
+    out.push("public_pool_refusals_total{reason=\"event_pressure\"} ${d.refusals.event_pressure}\n")
+    out.push("public_pool_refusals_total{reason=\"worker_queue\"} ${d.refusals.worker_queue}\n")
+    out.push("public_pool_authorization_failures_total{reason=\"unsubscribed\"} ${d.auth_failures.unsubscribed}\n")
+    out.push("public_pool_authorization_failures_total{reason=\"parameters\"} ${d.auth_failures.parameters}\n")
+    out.push("public_pool_authorization_failures_total{reason=\"login\"} ${d.auth_failures.login}\n")
+    out.push("public_pool_authorization_failures_total{reason=\"password\"} ${d.auth_failures.password}\n")
+    out.push("public_pool_authorization_failures_total{reason=\"difficulty\"} ${d.auth_failures.difficulty}\n")
+    out.push("public_pool_authorization_failures_total{reason=\"worker\"} ${d.auth_failures.worker}\n")
+    out.push("public_pool_authorization_failures_total{reason=\"address\"} ${d.auth_failures.address}\n")
+    out.push("public_pool_authorization_failures_total{reason=\"unavailable\"} ${d.auth_failures.unavailable}\n")
+    out.push("public_pool_login_timeouts_total{stage=\"silent\"} ${d.login_timeouts.silent}\n")
+    out.push("public_pool_login_timeouts_total{stage=\"partial\"} ${d.login_timeouts.partial}\n")
+    out.push("public_pool_login_timeouts_total{stage=\"unsubscribed\"} ${d.login_timeouts.unsubscribed}\n")
+    out.push("public_pool_login_timeouts_total{stage=\"subscribed\"} ${d.login_timeouts.subscribed}\n")
+    out.push("public_pool_login_timeouts_total{stage=\"rejected\"} ${d.login_timeouts.rejected}\n")
+    out.push("public_pool_first_share_waiting ${d.first_shares.waiting}\n")
+    out.push("public_pool_first_shares_total{delay=\"under_15s\"} ${d.first_shares.under_15s}\n")
+    out.push("public_pool_first_shares_total{delay=\"from_15s\"} ${d.first_shares.from_15s}\n")
+    out.push("public_pool_first_shares_total{delay=\"from_60s\"} ${d.first_shares.from_60s}\n")
+    out.push("public_pool_first_shares_total{delay=\"from_120s\"} ${d.first_shares.from_120s}\n")
+    out.push("public_pool_closed_without_share_total ${d.first_shares.closed_without_share}\n")
+    out.push("public_pool_session_opened_total ${d.sessions.opened}\n")
+    out.push("public_pool_session_authorized_total ${d.sessions.authorized}\n")
+    out.push("public_pool_session_failed_authorizations_total ${d.sessions.failed_authorizations}\n")
+    out.push("public_pool_session_closed_before_auth_total ${d.sessions.closed_before_auth}\n")
+    out.push("public_pool_session_closed_after_auth_total ${d.sessions.closed_after_auth}\n")
+    out.push("public_pool_session_peer_or_read_error_total ${d.sessions.peer_or_read_error}\n")
+    out.push("public_pool_session_protocol_limit_total ${d.sessions.protocol_limit}\n")
+    out.push("public_pool_session_auth_timeout_total ${d.sessions.auth_timeout}\n")
+    out.push("public_pool_session_idle_timeout_total ${d.sessions.idle_timeout}\n")
+    out.push("public_pool_session_write_timeout_total ${d.sessions.write_timeout}\n")
+    out.push("public_pool_session_write_failure_total ${d.sessions.write_failure}\n")
+    out.push("public_pool_binary_pending ${d.binary_pending}\npublic_pool_binary_retries_total ${d.binary_retries}\n")
+    out.push("public_pool_binary_recovered_total ${d.binary_recovered}\n")
+    out.push("public_pool_binary_active ${d.binary_active}\npublic_pool_binary_total ${d.binary_total}\npublic_pool_binary_failures_total ${d.binary_failures}\n")
+    out.push("public_pool_v1_return_available ${if d.return_available { 1u64 } else { 0u64 }}\n")
+    out.push("public_pool_session_returned_total ${d.sessions.returned}\n")
+    out.push("public_pool_session_setup_failure_total ${d.sessions.setup_failure}\n")
+    out
+}

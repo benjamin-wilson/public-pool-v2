@@ -1,0 +1,193 @@
+namespace public_pool
+
+// The lower ranges belong to V1 and to retry attempts on the migration
+// relay. A worker allocates these tokens locally, independently of channels.
+const SV2_TOKEN: u64 = 0x1000000000000000
+
+fn join_sv2(mut peers: Map<u64,Sv2Peer>, mut poll: std.sys.Poller, raw: i32, token: u64,
+        now: u64, mut stats: Sv2Counts) -> bool needs { std.sys.Poll } {
+    if (try std.sys.Poll.register(mut poll,raw,std.sys.Token { raw: token },
+            std.sys.Interest.of(.Readable))).is_err() { return false }
+    peers.insert(token,Sv2Peer { link: Sv2Link { io: Socket { raw,token } }, last_rx: now })
+    stats.sockets += 1
+    true
+}
+
+fn Sv2Peer.close(p: Sv2Peer, hub: Hub, mut poll: std.sys.Poller, mut stats: Sv2Counts)
+        needs { Native, std.sys.Net, std.sys.Poll } {
+    for c in p.channels.values_view() { c.disconnect(hub,mut stats) }
+    Native.sv2_free(p.link.state)
+    p.link.io.close(mut poll)
+    let _ = hub.active.fetch_sub(1,.Relaxed)
+    stats.sockets -= 1
+}
+
+priv fn Sv2Peer.message(mut p: Sv2Peer, ext: u16, kind: u8, mut b: Sv2Body, cfg: Config, hub: Hub,
+        mut book: Book, mut stats: Sv2Counts, now: u64, wall: u64) -> bool needs { Native } fails { Malformed } {
+    if !p.setup {
+        if kind != 0 || ext != 0 { return false }
+        let answer = try p.negotiate(mut b,book,mut stats)
+        if answer is .Ok(keep) { return keep }
+        return p.setup_error(0,"invalid-setup",mut stats)
+    }
+    // Unknown extensions addressed to this endpoint are ignored. Channel
+    // frames on the base protocol must carry the channel bit and ID.
+    if (ext & 0x7fff) != 0 { return true }
+    if kind == SV2_OPEN_STANDARD || kind == SV2_OPEN_EXTENDED {
+        p.opens += 1
+        if ext != 0 || p.opens > 64 { return false }
+        return p.open_channel(mut b,kind == SV2_OPEN_EXTENDED,cfg,hub,mut book,mut stats,now,wall/1000000)?
+    }
+    if ext != 0x8000 { return false }
+    if kind == SV2_UPDATE {
+        p.updates += 1
+        if p.updates > 64 { return false }
+        return p.update_channel(mut b,cfg,hub,book,mut stats,now)?
+    }
+    if kind == SV2_CLOSE { return p.close_channel(mut b,hub,mut stats)? }
+    if kind == SV2_SUBMIT_STANDARD || kind == SV2_SUBMIT_EXTENDED {
+        return p.submit(mut b,kind == SV2_SUBMIT_EXTENDED,cfg,hub,book,mut stats,now,wall)?
+    }
+    false
+}
+
+priv fn Sv2Peer.receive(mut p: Sv2Peer, authority: u64, cfg: Config, hub: Hub, mut book: Book,
+        mut stats: Sv2Counts, now: u64) -> bool needs { Native, std.sys.Clock } {
+    let length = p.link.io.input.len()
+    if length > 8192+SV2_MAX_BODY+22 { return false }
+    let pos = 0u64
+    if p.link.state == 0 {
+        if length < 64 { return true }
+        let answer = [0u8;234]
+        let state = Native.sv2_accept(authority,p.link.io.input.view_of()[0..64],mut answer)
+        if state == 0 { return false }
+        p.link.state = state
+        p.link.io.output.push_bytes(answer)
+        stats.handshakes += 1
+        pos = 64
+    }
+    if now-p.rate_window >= SECOND {
+        p.rate_window = now
+        p.messages = 0
+        p.opens = 0
+        p.updates = 0
+    }
+    let wall = std.sys.Clock.wall().ns.to_u64()/1000
+    while pos < length && !p.link.io.closing {
+        if p.link.header == 0 {
+            if length-pos < 22 { break }
+            let h = Native.sv2_header(p.link.state,p.link.io.input.view_of()[pos..pos+22])
+            if h == 0 { return false }
+            p.link.header = h
+            pos += 22
+        }
+        let header = p.link.header
+        let size = header & 0xffffff
+        if size == 0 || size > SV2_MAX_BODY { return false }
+        if length-pos < size+16 { break }
+        p.messages += 1
+        if p.messages > 64+64*p.channels.len() { return false }
+        let bytes = Vec.filled<u8>(size,0)
+        if Native.sv2_record(p.link.state,0,p.link.io.input.view_of()[pos..pos+size+16],mut bytes) != 1 {
+            return false
+        }
+        pos += size+16
+        p.link.header = 0
+        let body = Sv2Body { bytes }
+        let had_channels = !p.channels.is_empty()
+        let processed = p.message((header >> 32).to_u16(),(header >> 24).to_u8(),
+            mut body,cfg,hub,mut book,mut stats,now,wall) ?? false
+        if !processed { return false }
+        if had_channels || !p.channels.is_empty() { p.last_rx = now }
+    }
+    if pos != 0 { p.link.io.input.consume(pos) }
+    true
+}
+
+fn sv2_event(mut peers: Map<u64,Sv2Peer>, authority: u64, event: std.sys.PollEvent, cfg: Config,
+        hub: Hub, mut book: Book, mut poll: std.sys.Poller, mut scratch: std.bytes.Bytes,
+        mut stats: Sv2Counts, now: u64) needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let token = event.token.raw
+    let .Some(index) = peers.index_of_opt(token) else { return }
+    let keep = false
+    peers.with_value_mut(index) { mut p =>
+        if event.readable && !p.link.io.closing {
+            if !p.link.io.read(mut scratch) { return }
+            if !p.receive(authority,cfg,hub,mut book,mut stats,now) {
+                stats.protocol_errors += 1
+                return
+            }
+        }
+        // A submitted block in a complete final frame has already been
+        // dispatched before processing a concurrent TCP hangup.
+        if event.error || (event.hangup && !event.readable) { return }
+        keep = p.link.io.flush(mut poll,now)
+    }
+    if !keep {
+        if peers.remove(token) is .Some(p) { p.close(hub,mut poll,mut stats) }
+    }
+}
+
+priv fn sv2_notify(mut channels: Map<u32,Sv2Channel>, mut link: Sv2Link, cfg: Config,
+        book: Book, rolling: bool, now: u64, mut stats: Sv2Counts) -> bool needs { Native } {
+    let ok = true
+    channels.for_each_mut { _, mut c =>
+        if !ok { return }
+        ok = c.job(mut link,book,cfg,rolling,book.clean,now)
+        if ok { stats.jobs += 1 }
+    }
+    ok
+}
+
+priv fn sv2_adjust(mut channels: Map<u32,Sv2Channel>, mut link: Sv2Link, cfg: Config, hub: Hub,
+        book: Book, rolling: bool, now: u64, mut stats: Sv2Counts) -> bool needs { Native } {
+    let ok = true
+    channels.for_each_mut { _, mut c =>
+        if !ok { return }
+        let previous = c.session.units.clone()
+        if c.session.retarget(cfg,now) {
+            ok = c.retarget(mut link,book,cfg,hub,now,rolling,previous)
+            if ok && previous != c.session.units { stats.jobs += 1 }
+        }
+    }
+    ok
+}
+
+// Both sweep and broadcast run on the existing socket owner. A stalled
+// client can only fill its own bounded queue. Never wait for its writes.
+fn sv2_tick(mut peers: Map<u64,Sv2Peer>, cfg: Config, hub: Hub, book: Book, mut poll: std.sys.Poller,
+        mut stats: Sv2Counts, now: u64, publish: bool) needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dead = Vec.new<u64>()
+    let can_roll = sv2_rolling(book)
+    if publish { stats.last_sent = 0; stats.last_us = 0 }
+    peers.for_each_mut { token, mut p =>
+        let busy = p.link.io.waiting
+        let timeout = if p.channels.is_empty() { 15*SECOND } else { cfg.idle_seconds*SECOND }
+        if now-p.last_rx > timeout || (busy && now-p.link.io.blocked_since > 10*SECOND) {
+            stats.timed_out += 1
+            dead.push(token)
+            return
+        }
+        if p.channels.is_empty() || p.link.io.closing { return }
+        // Never silently rescind negotiated rolling support or let version
+        // changes override a template's required consensus bits.
+        if !p.fixed && !can_roll && !book.works.is_empty() {
+            dead.push(token)
+            return
+        }
+        let ok = true
+        if publish {
+            ok = sv2_notify(mut p.channels,mut p.link,cfg,book,!p.fixed,now,mut stats)
+        } else if !busy && hub.online.load(.Acquire) {
+            ok = sv2_adjust(mut p.channels,mut p.link,cfg,hub,book,!p.fixed,now,mut stats)
+        }
+        if !ok || !p.link.io.flush(mut poll,now) { dead.push(token); return }
+        if publish && !p.link.io.waiting {
+            stats.last_sent += p.channels.len()
+            stats.last_us = (std.sys.Clock.now()-book.works[book.works.len()-1].published_ns)/1000
+        }
+    }
+    for token in dead {
+        if peers.remove(token) is .Some(p) { p.close(hub,mut poll,mut stats) }
+    }
+}

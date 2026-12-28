@@ -1,0 +1,39 @@
+services:
+  pool:
+    build: .
+    image: public-pool:local
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    stop_grace_period: 45s
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      POOL_STRATUM_LISTEN: "0.0.0.0:${POOL_PORT:-3333}"
+      POOL_STRATUM_WORKERS:
+      POOL_STRATUM_MAX_CONNECTIONS:
+      POOL_STRATUM_START_DIFFICULTY:
+      POOL_STRATUM_MINIMUM_DIFFICULTY:
+      POOL_STRATUM_TARGET_SHARE_SECONDS:
+      POOL_STORAGE_RAW_DAYS:
+      POOL_STORAGE_MINUTE_DAYS:
+      POOL_STORAGE_TEN_MINUTE_DAYS:
+      POOL_STORAGE_HOUR_DAYS:
+      POOL_STORAGE_DAILY_DAYS:
+      POOL_NETWORK: "${POOL_NETWORK:-mainnet}"
+      POOL_WEB_METRICS: "${POOL_WEB_METRICS:-auto}"
+      POOL_BITCOIN_RPC_URL: "${POOL_BITCOIN_RPC_URL:-http://host.docker.internal:8332}"
+      POOL_BITCOIN_USER: "${POOL_BITCOIN_USER:?set the dedicated Bitcoin RPC username}"
+      POOL_BITCOIN_PASSWORD: "${POOL_BITCOIN_PASSWORD:?set the dedicated Bitcoin RPC password}"
+      POOL_BITCOIN_ZMQ_HASHBLOCK: "${POOL_BITCOIN_ZMQ_HASHBLOCK:-}"
+      POOL_OPERATOR_FEE_BASIS_POINTS: "${POOL_OPERATOR_FEE_BASIS_POINTS:-0}"
+      POOL_OPERATOR_ADDRESS: "${POOL_OPERATOR_ADDRESS:-}"
+    ports:
+      - "${POOL_BIND:-127.0.0.1}:${POOL_PORT:-3333}:${POOL_PORT:-3333}"
+      - "127.0.0.1:${POOL_WEB_PORT:-8080}:8080"
+    volumes:
+      - standalone:/data
+    ulimits:
+      nofile: {soft: 200000, hard: 200000}
+volumes:
+  standalone:

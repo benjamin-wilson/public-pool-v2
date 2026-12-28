@@ -1,0 +1,108 @@
+namespace public_pool
+
+// The largest inbound Mining Protocol message we support is SetupConnection
+// (five length-prefixed strings). Decline wider protocols before processing
+// any of their messages. Encrypted headers are authenticated before allocation.
+const SV2_MAX_BODY: u64 = 4096
+const SV2_OPEN_STANDARD: u8 = 0x10
+const SV2_OPEN_EXTENDED: u8 = 0x13
+const SV2_UPDATE: u8 = 0x16
+const SV2_CLOSE: u8 = 0x18
+const SV2_SUBMIT_STANDARD: u8 = 0x1a
+const SV2_SUBMIT_EXTENDED: u8 = 0x1b
+const SV2_REQUIRE_STANDARD: u32 = 1
+const SV2_REQUIRE_ROLLING: u32 = 4
+const SV2_ROLL_MASK: u32 = 0x1fffffe0
+
+struct Sv2Body {
+    bytes: Vec<u8>
+    pos: u64 = 0
+}
+
+fn Sv2Body.take(mut b: Sv2Body, n: u64) -> u64 fails { Malformed } {
+    let pos = b.pos
+    if pos > b.bytes.len() || n > b.bytes.len()-pos { fail Malformed { at: pos } }
+    b.pos += n
+    pos
+}
+
+fn Sv2Body.done(b: Sv2Body) fails { Malformed } {
+    if b.pos != b.bytes.len() { fail Malformed { at: b.pos } }
+}
+
+fn Sv2Body.byte(mut b: Sv2Body) -> u8 fails { Malformed } {
+    let i = b.take(1)?
+    b.bytes[i]
+}
+
+fn Sv2Body.short(mut b: Sv2Body) -> u16 fails { Malformed } {
+    let i = b.take(2)?
+    b.bytes[i].to_u16() | (b.bytes[i+1].to_u16() << 8)
+}
+
+fn Sv2Body.word(mut b: Sv2Body) -> u32 fails { Malformed } {
+    let i = b.take(4)?
+    b.bytes[i].to_u32() | (b.bytes[i+1].to_u32() << 8) |
+        (b.bytes[i+2].to_u32() << 16) | (b.bytes[i+3].to_u32() << 24)
+}
+
+fn Sv2Body.text(mut b: Sv2Body) -> str fails { Malformed } {
+    let n = b.byte()?.to_u64()
+    let pos = b.take(n)?
+    let value = std.text.from_utf8_slice(b.bytes.view_of()[pos..pos+n])?
+    if !plain_text(value,255) { fail Malformed { at: pos } }
+    value
+}
+
+fn Sv2Body.target(mut b: Sv2Body) -> [u8;32] fails { Malformed } {
+    let i = b.take(32)?
+    let out = [0u8;32]
+    for j in 0..32 { out[j] = b.bytes[i+j] }
+    out
+}
+
+struct Sv2Link {
+    io: Socket
+    state: u64 = 0
+    header: u64 = 0
+}
+
+fn Sv2Link.send(mut link: Sv2Link, kind: u8, channel: bool, payload: [u8]) -> bool needs { Native } {
+    // Header and body have independent authentication tags. Once sealed
+    // neither can be dropped, coalesced or reordered without losing sync.
+    let size = payload.len + 38
+    if payload.len == 0 || payload.len > SV2_MAX_BODY ||
+            link.io.output.len()+size > MAX_QUEUE { return false }
+    let raw = std.bytes.Bytes.with_capacity(6+payload.len)
+    raw.push_u16_le(if channel { 0x8000 } else { 0 })
+    raw.push_byte(kind)
+    raw.push_u24_le(payload.len.to_u32())
+    raw.push_bytes(payload)
+    let wire = Vec.filled<u8>(size,0)
+    if Native.sv2_record(link.state,1,raw,mut wire) != 1 { return false }
+    link.io.output.push_bytes(wire)
+    true
+}
+
+// Only local ASCII error codes cross this boundary. Never echo client text.
+fn Sv2Link.problem(mut link: Sv2Link, kind: u8, id: u32, sequence: u32, code: str) -> bool needs { Native } {
+    if code.len() > 255 { return false }
+    let msg = std.bytes.Bytes.new()
+    msg.push_u32_le(id)
+    if kind == 0x1d { msg.push_u32_le(sequence) }
+    msg.push_byte(code.len().to_u8())
+    msg.push_str(code)
+    link.send(kind,kind == 0x17 || kind == 0x1d || kind == SV2_CLOSE,msg)
+}
+
+test "SV2 bounded little endian fields and canonical length prefixes" {
+    let b = Sv2Body { bytes: [0x45,0x23,0x01,0x02,0x03,0x84,3,0x42,0x54,0x43] }
+    assert b.short()? == 0x2345 && b.word()? == 0x84030201
+    assert (try b.done()).is_err() && b.text()? == "BTC"
+    b.done()?
+    assert (try b.byte()).is_err() && (try b.take(std.u64.MAX)).is_err()
+    for value in [[1u8,0xff], [1u8,0x00], [2u8,0x31]] {
+        let bad = Sv2Body { bytes: [value[0],value[1]] }
+        assert (try bad.text()).is_err()
+    }
+}

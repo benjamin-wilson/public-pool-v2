@@ -1,0 +1,178 @@
+namespace public_pool
+
+// Optional migration support for a listener that previously multiplexed
+// plaintext JSON and binary Stratum. The configured original pool owns
+// the binary protocol, authentication, encryption, work and accounting.
+const BINARY_LIMIT: u64 = 2048
+const UPSTREAM_TOKEN: u64 = 8589934592
+
+enum FirstFrame { Wait, Local, Binary }
+
+// The initial binary message is 64 bytes. In particular a random first
+// byte of '{', LF or a space alone cannot identify the protocol.
+fn first_frame(data: [u8]) -> FirstFrame {
+    let i = 0u64
+    let nontext = false
+    let initial = std.num.min(64u64, data.len)
+    while i < initial {
+        let b = data[i]
+        if b >= 127 || (b < 32 && b != 9 && b != 10 && b != 13) { nontext = true }
+        i += 1
+    }
+    let j = 0u64
+    while j < initial && (data[j]==32 || data[j]==9 || data[j]==10 || data[j]==13) { j += 1 }
+    if j < initial && data[j]=='{' {
+        j += 1
+        while j < initial && (data[j]==32 || data[j]==9 || data[j]==13) { j += 1 }
+        if j < initial && (data[j]=='"' || data[j]=='}') {
+            if initial >= 8 && !nontext { return .Local }
+            // Valid JSON keys precede miner-supplied UTF-8. The final byte
+            // of a fragmented read may be in the middle of a code point.
+            if initial >= j+4 && (data[j+1]=='i' || data[j+1]=='m' || data[j+1]=='p' ||
+                    data[j+1]=='j' || data[j+1]==92) && data[j+2] >= 32 && data[j+2] < 127 &&
+                    data[j+3] >= 32 && data[j+3] < 127 { return .Local }
+        }
+    }
+    if initial < 64 { return .Wait }
+    if nontext { .Binary } else { .Local }
+}
+
+// During a planned restart the upstream may refuse connections for several
+// seconds. Only retry TCP setup, before the first byte can leave this relay.
+// Each lane retries from its existing one-second sweep, never in a poll loop.
+const BINARY_SETUP_NS: u64 = 20 * SECOND
+
+struct BinaryPipe {
+    client: Socket
+    upstream: Socket
+    connecting: bool = true
+    started: u64
+    activity: u64
+    attempts: u64 = 0
+    next_attempt: u64 = 0
+}
+
+fn BinaryPipe.close(b: BinaryPipe, mut poll: std.sys.Poller, hub: Hub)
+        needs { Native, std.sys.Net, std.sys.Poll } {
+    b.client.close(mut poll)
+    if b.upstream.raw >= 0 { b.upstream.close(mut poll) }
+    if b.connecting { let _ = hub.binary_pending.fetch_sub(1,.Relaxed) }
+    let _ = hub.binary_active.fetch_sub(1,.Relaxed)
+    let _ = hub.active.fetch_sub(1,.Relaxed)
+}
+
+priv fn BinaryPipe.defer_dial(mut b: BinaryPipe, mut poll: std.sys.Poller, now: u64)
+        needs { Native, std.sys.Net, std.sys.Poll } {
+    if b.upstream.raw >= 0 {
+        b.upstream.close(mut poll)
+        b.upstream.raw = -1
+    }
+    b.next_attempt = now + SECOND/2
+}
+
+priv fn BinaryPipe.dial(mut b: BinaryPipe, cfg: Config, hub: Hub, mut poll: std.sys.Poller, now: u64)
+        -> bool needs { Native, std.sys.Net, std.sys.Poll } {
+    let .Ok(addr) = try std.sys.SocketAddr.parse(cfg.binary_upstream) else { return false }
+    if b.attempts > 0 { let _ = hub.binary_retries.fetch_add(1,.Relaxed) }
+    b.attempts += 1
+    let .Ok(dial) = try std.sys.Net.connect_start(addr) else {
+        b.defer_dial(mut poll,now)
+        return true
+    }
+    let raw = match move dial {
+        .Connected { fd } => std.os.into_raw(move fd),
+        .InProgress { fd } => std.os.into_raw(move fd)
+    }
+    // Ignore late events for an earlier file descriptor, even after fd reuse.
+    b.upstream.token = b.client.token + b.attempts*UPSTREAM_TOKEN
+    b.upstream.raw = raw
+    b.upstream.blocked_since = now
+    (try std.sys.Poll.register(mut poll,raw,std.sys.Token { raw: b.upstream.token },
+        std.sys.Interest.of(.Writable))).is_ok()
+}
+
+fn start_binary(cfg: Config, hub: Hub, mut poll: std.sys.Poller, mut pipes: Map<u64,BinaryPipe>,
+        move client: Socket, now: u64) needs { Native, std.sys.Net, std.sys.Poll } {
+    if hub.binary_active.fetch_add(1,.Relaxed) >= BINARY_LIMIT {
+        let _ = hub.binary_active.fetch_sub(1,.Relaxed)
+        client.close(mut poll)
+        let _ = hub.active.fetch_sub(1,.Relaxed)
+        let _ = hub.binary_failures.fetch_add(1,.Relaxed)
+        return
+    }
+    let _ = hub.binary_pending.fetch_add(1,.Relaxed)
+    let token = client.token
+    let upstream = Socket { raw: -1, token: token+UPSTREAM_TOKEN, waiting: true }
+    upstream.output = std.mem.replace(mut client.input, std.bytes.Bytes.new())
+    let pipe = BinaryPipe { client: move client, upstream: move upstream, started: now, activity: now }
+    if !pipe.dial(cfg,hub,mut poll,now) {
+        pipe.close(mut poll,hub)
+        let _ = hub.binary_failures.fetch_add(1,.Relaxed)
+        return
+    }
+    pipes.insert(token,move pipe)
+    let _ = hub.binary_total.fetch_add(1,.Relaxed)
+}
+
+priv fn finish_binary(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    (try std.sys.Net.connect_finish(fd)).is_ok()
+}
+
+priv fn forward(mut src: Socket, mut dest: Socket, blocked: bool, mut poll: std.sys.Poller,
+        mut scratch: std.bytes.Bytes, now: u64) -> bool needs { Native, std.sys.Net, std.sys.Poll } {
+    if !src.read(mut scratch) { return false }
+    if !dest.queue(src.input) { return false }
+    src.input.clear()
+    blocked || dest.flush(mut poll,now)
+}
+
+fn BinaryPipe.pump(mut b: BinaryPipe, hub: Hub, e: std.sys.PollEvent, mut poll: std.sys.Poller,
+        mut scratch: std.bytes.Bytes, now: u64) -> bool needs { Native, std.sys.Net, std.sys.Poll } {
+    let up = e.token.raw != b.client.token
+    if up && (b.upstream.raw < 0 || e.token.raw != b.upstream.token) { return true }
+    if up && b.connecting {
+        if e.error || !finish_binary(b.upstream.raw) {
+            b.defer_dial(mut poll,now)
+            return true
+        }
+        b.connecting = false
+        let _ = hub.binary_pending.fetch_sub(1,.Relaxed)
+        if b.attempts > 1 { let _ = hub.binary_recovered.fetch_add(1,.Relaxed) }
+    }
+    if e.readable {
+        b.activity = now
+        if up {
+            if !forward(mut b.upstream,mut b.client,false,mut poll,mut scratch,now) { return false }
+        } else if !forward(mut b.client,mut b.upstream,b.connecting,mut poll,mut scratch,now) { return false }
+    }
+    if e.error || (e.hangup && !e.readable) { return false }
+    if up { b.upstream.flush(mut poll,now) } else { b.client.flush(mut poll,now) }
+}
+
+fn BinaryPipe.keep(mut b: BinaryPipe, cfg: Config, hub: Hub, mut poll: std.sys.Poller, now: u64)
+        -> bool needs { Native, std.sys.Net, std.sys.Poll } {
+    if b.connecting {
+        if now >= b.started + BINARY_SETUP_NS { return false }
+        if b.upstream.raw >= 0 && now >= b.upstream.blocked_since + 5*SECOND {
+            b.defer_dial(mut poll,now)
+        }
+        if b.upstream.raw < 0 && now >= b.next_attempt { return b.dial(cfg,hub,mut poll,now) }
+        return true
+    }
+    now <= b.activity + 3600*SECOND &&
+        (!b.upstream.waiting || now <= b.upstream.blocked_since + 10*SECOND) &&
+        (!b.client.waiting || now <= b.client.blocked_since + 10*SECOND)
+}
+
+test "classify fragmented initial frames without interpreting binary traffic" {
+    assert first_frame("  {") is .Wait
+    assert first_frame("  {\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n") is .Local
+    let data = [0xabu8;64]
+    for first in [10u8,32u8,123u8,0u8] {
+        data[0] = first
+        assert first_frame(data[0..63]) is .Wait
+        assert first_frame(data) is .Binary
+    }
+}

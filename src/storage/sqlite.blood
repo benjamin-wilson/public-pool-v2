@@ -1,0 +1,336 @@
+namespace public_pool
+
+struct DbError {}
+
+fn execute(db: u64, sql: str) needs { Native } fails { DbError } {
+    if Native.db_query(db, sql, "", 0) < 0 { fail DbError {} }
+}
+
+fn bind(db: u64, sql: str, value: str) needs { Native } fails { DbError } {
+    if Native.db_query(db, sql, value, 2) < 0 { fail DbError {} }
+}
+
+fn scalar_bytes(db: u64, sql: str, param: Option<str>) -> std.bytes.Bytes needs { Native } fails { DbError } {
+    let size = if param is .Some(v) { Native.db_query(db, sql, v, 2) }
+        else { Native.db_query(db, sql, "", 1) }
+    if size < 0 { fail DbError {} }
+    let buf = std.bytes.Bytes.new()
+    if size == 0 { return buf }
+    buf.resize(size.to_u64(), 0)
+    if Native.db_copy(db, mut buf.slice_mut(0, size.to_u64())) != 1 { fail DbError {} }
+    buf
+}
+
+fn scalar(db: u64, sql: str, param: Option<str>) -> str needs { Native } fails { DbError } {
+    let buf = scalar_bytes(db,sql,param)?
+    try { buf.to_str()? } catch { _ => fail DbError {} }
+}
+
+const LOCAL_SCHEMA: str = r#"
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+PRAGMA foreign_keys=ON;
+PRAGMA wal_autocheckpoint=1000;
+CREATE TABLE IF NOT EXISTS deployment (
+    id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS history (
+    span INTEGER NOT NULL, bucket INTEGER NOT NULL, address TEXT NOT NULL,
+    worker TEXT NOT NULL, credits INTEGER NOT NULL, shares INTEGER NOT NULL,
+    best REAL NOT NULL, PRIMARY KEY(span,bucket,address,worker)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS worker_history ON history(address,span,bucket);
+CREATE TABLE IF NOT EXISTS records (
+    address TEXT NOT NULL, worker TEXT NOT NULL, best REAL NOT NULL,
+    PRIMARY KEY(address,worker)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS high_scores (
+    id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blocks (
+    hash TEXT PRIMARY KEY, ts INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS blocks_time ON blocks(ts DESC);
+CREATE TABLE IF NOT EXISTS pending_blocks (
+    hash TEXT PRIMARY KEY, body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS accepted (
+    ts INTEGER NOT NULL, hash TEXT PRIMARY KEY, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS accepted_time ON accepted(ts);
+CREATE INDEX IF NOT EXISTS accepted_address_time ON accepted(json_extract(data,'$.miner.address'),ts,hash);
+CREATE TABLE IF NOT EXISTS templates (
+    id TEXT PRIMARY KEY, ts INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL, payload BLOB
+);
+PRAGMA user_version=2;
+"#
+
+// Maintain counts in the same transactions as enqueue/dequeue. A status
+// request never needs to scan the journal while PostgreSQL is unavailable.
+const JOURNAL_COUNTERS: str = r#"
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS journal_stats(
+    id INTEGER PRIMARY KEY CHECK(id=1), batches INTEGER NOT NULL, shares INTEGER NOT NULL
+);
+INSERT INTO journal_stats SELECT 1,count(*),
+    coalesce(sum(coalesce(json_extract(data,'$.count'),json_array_length(data,'$.shares'),0)),0)
+    FROM outbox WHERE NOT EXISTS(SELECT 1 FROM journal_stats)
+    HAVING NOT EXISTS(SELECT 1 FROM journal_stats);
+CREATE TRIGGER IF NOT EXISTS journal_enqueue AFTER INSERT ON outbox
+BEGIN
+    UPDATE journal_stats SET batches=batches+1,
+       shares=shares+coalesce(json_extract(new.data,'$.count'),json_array_length(new.data,'$.shares'),0);
+END;
+CREATE TRIGGER IF NOT EXISTS journal_dequeue AFTER DELETE ON outbox
+BEGIN
+    UPDATE journal_stats SET batches=batches-1,
+       shares=shares-coalesce(json_extract(old.data,'$.count'),json_array_length(old.data,'$.shares'),0);
+END;
+COMMIT;
+"#
+
+fn open_writer(cfg: Config) -> u64 needs { Native } fails { DbError } {
+    let db = Native.db_open(cfg.database, 1)
+    if db == 0 { fail DbError {} }
+    errdefer Native.db_close(db)
+    let version = scalar(db, "PRAGMA user_version", .None)?
+    if version != "0" && version != "1" && version != "2" { fail DbError {} }
+    if version == "1" {
+        execute(db,"BEGIN IMMEDIATE; ALTER TABLE outbox ADD COLUMN payload BLOB; PRAGMA user_version=2; COMMIT")?
+    }
+    execute(db, LOCAL_SCHEMA)?
+    let deployment = "${cfg.network}/${cfg.server}"
+    bind(db, "INSERT OR IGNORE INTO deployment VALUES(1, ?1)", deployment)?
+    if scalar(db, "SELECT name FROM deployment", .None)? != deployment { fail DbError {} }
+    if cfg.server { execute(db,JOURNAL_COUNTERS)? }
+    db
+}
+
+const UPSERT_HISTORY: str = r#"
+INSERT INTO history(span,bucket,address,worker,credits,shares,best)
+SELECT seconds, (ts/seconds)*seconds, address, worker, pp_sum(credits), sum(shares), max(best)
+FROM (
+  SELECT json_extract(value,'$.ts') AS ts, json_extract(value,'$.address') AS address,
+         json_extract(value,'$.worker') AS worker, json_extract(value,'$.credits') AS credits,
+         json_extract(value,'$.shares') AS shares, json_extract(value,'$.best') AS best
+  FROM json_each(?1)
+) CROSS JOIN (SELECT 60 AS seconds UNION ALL SELECT 600 UNION ALL SELECT 3600 UNION ALL SELECT 86400)
+GROUP BY seconds, (ts/seconds)*seconds, address, worker
+ON CONFLICT(span,bucket,address,worker) DO UPDATE SET
+credits=pp_add(history.credits,excluded.credits),shares=history.shares+excluded.shares,best=max(history.best,excluded.best);
+"#
+
+const UPSERT_BEST: str = r#"
+INSERT INTO records(address,worker,best)
+SELECT json_extract(value,'$.address'), json_extract(value,'$.worker'), json_extract(value,'$.best')
+FROM json_each(?1) WHERE true ON CONFLICT(address,worker)
+DO UPDATE SET best=max(records.best,excluded.best);
+"#
+
+@derive(std.Json)
+struct Point {
+    address: str
+    worker: str
+    ts: u64
+    credits: str
+    shares: u64
+    best: f64
+}
+
+struct Batch {
+    origin: u64 = 0
+    sequence: u64 = 0
+    points: Map<str,Point> = Map.new<str,Point>()
+    scores: str = ""
+    raw: Vec<Share> = []
+    templates: Vec<str> = []
+    blocks: Vec<Found> = []
+    pending: str = ""
+    since: u64 = 0
+    count: u64 = 0
+}
+
+fn Batch.add(mut b: Batch, cfg: Config, move share: Share) fails { DbError } {
+    if !valid_credit(share) || !share.actual.is_finite() || share.actual < 0.0 { fail DbError {} }
+    if !cfg.server {
+        let minute = share.at_us/60000000*60
+        let k = "$minute:${share.miner.address}:${share.miner.worker}"
+        if b.points.index_of_opt(k) is .Some(i) {
+            let .Some(current) = b.points.get_view(k) else { fail DbError {} }
+            let .Ok(prior) = try std.bigint.BigInt.parse(current.credits) else { fail DbError {} }
+            let .Ok(earned) = try std.bigint.BigInt.parse(share.credited.text) else { fail DbError {} }
+            b.points.with_value_mut(i) { mut row =>
+                row.credits = prior.add(earned).to_str()
+                row.shares += 1
+                row.best = std.num.max(row.best, share.actual)
+            }
+        } else {
+            b.points.insert(k, Point { ts: minute, address: share.miner.address.clone(),
+                worker: share.miner.worker.clone(), credits: share.credited.text.clone(), shares: 1, best: share.actual })
+        }
+    }
+    b.count += 1
+    if cfg.raw_days != 0 { b.raw.push(move share) }
+}
+
+fn Batch.save(b: Batch, cfg: Config, db: u64) needs { Native } fails { DbError } {
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try execute(db, "ROLLBACK") }
+    if b.scores != "" {
+        bind(db,"INSERT OR REPLACE INTO high_scores(id,data) VALUES(1,?1)",b.scores)?
+    }
+    if !b.blocks.is_empty() {
+        // Keep the insertion order stable for candidates found in the same
+        // second. The block history cursor uses the original rowid.
+        bind(db, r#"INSERT INTO blocks SELECT json_extract(value,'$.hash'),json_extract(value,'$.at'),value
+            FROM json_each(?1) WHERE true ON CONFLICT(hash) DO UPDATE SET data=excluded.data"#,
+            std.json.encode(b.blocks))?
+        let record = b.blocks[0]
+        if b.pending != "" {
+            if (try parse_hash(record.hash)).is_err() { fail DbError {} }
+            if Native.db_pair(db,"INSERT OR REPLACE INTO pending_blocks VALUES(?1,?2)",record.hash,b.pending) != 1 {
+                fail DbError {}
+            }
+        } else if record.status != "unknown" && record.status != "submitting" {
+            bind(db,"DELETE FROM pending_blocks WHERE hash=?1",record.hash)?
+        }
+    }
+    if cfg.server {
+        let templates = std.text.join(b.templates, ",")
+        let scores = if b.scores == "" { "" } else { ",\"scores\":${b.scores}" }
+        let meta = "{\"copy\":${copy_format(b.raw)},\"origin\":${b.origin},\"sequence\":${b.sequence},\"count\":${b.raw.len()},\"templates\":[$templates],\"blocks\":${std.json.encode(b.blocks)}$scores}"
+        bind(db, "INSERT INTO outbox(data) VALUES(?1)", meta)?
+        if !b.raw.is_empty() {
+            let .Ok(bytes) = try copy_rows(b.raw) else { fail DbError {} }
+            if Native.db_query(db,"UPDATE outbox SET payload=?1 WHERE seq=last_insert_rowid()",bytes,3) < 0 {
+                fail DbError {}
+            }
+        }
+    } else {
+        if b.points.len() > 0 {
+            let json = std.json.encode(b.points.values())
+            bind(db, UPSERT_HISTORY, json)?
+            bind(db, UPSERT_BEST, json)?
+        }
+        if !b.raw.is_empty() {
+            bind(db, r#"INSERT OR IGNORE INTO accepted SELECT json_extract(value,'$.at_us')/1000000,json_extract(value,'$.hash'),value FROM json_each(?1)"#,
+                std.json.encode(b.raw))?
+        }
+        if cfg.raw_days > 0 {
+            for t in b.templates {
+                bind(db, "INSERT OR IGNORE INTO templates VALUES(json_extract(?1,'$.id'),CAST(strftime('%s','now') AS INTEGER),?1)", t)?
+            }
+        }
+    }
+    execute(db, "COMMIT")?
+}
+
+fn expire(cfg: Config, db: u64, now: u64) needs { Native } fails { DbError } {
+    let spans = [60u64,600,3600,86400]
+    let retention = [cfg.minute_days,cfg.ten_days,cfg.hour_days,cfg.daily_days]
+    for i in 0..4 {
+        if retention[i] > 0 {
+            execute(db, "DELETE FROM history WHERE span=${spans[i]} AND bucket+${spans[i]} < $now-${retention[i]*86400}")?
+        }
+    }
+    if cfg.raw_days > 0 {
+        execute(db, "DELETE FROM accepted WHERE ts < $now-${cfg.raw_days*86400};
+          DELETE FROM templates WHERE ts < $now-${cfg.raw_days*86400+600}")?
+    }
+}
+
+// Publish an ordered snapshot after committing a change. Serving the block
+// list never performs SQLite I/O on the HTTP event loop.
+priv fn refresh_blocks(db: u64, hub: Hub) needs { Native } {
+    let json = scalar(db,"SELECT json_group_array(json(data)) FROM
+        (SELECT data FROM blocks ORDER BY ts DESC,rowid DESC LIMIT 100)",.None) ?? ""
+    let page = block_page(json) ?? ""
+    hub.recent_blocks.with { mut list => list = page }
+}
+
+fn local_writer(cfg: Config, hub: Hub) needs { Native, std.sys.Clock, std.sys.Stdio } {
+    let db = 0u64
+    defer Native.db_close(db)
+    let batch = Batch { origin: hub.run_id, sequence: 1 }
+    let cleanup = 0u64
+    let sample = 0u64
+    let capacity = if cfg.server { 2048u64 } else { 180u64 }
+    let interval = if cfg.server { 50000000u64 } else { 30000000000u64 }
+    while true {
+        let finished = hub.stats_done.load(.Acquire) && hub.submit_done.load(.Acquire) && hub.recovery_done.load(.Acquire)
+        if db == 0 {
+            db = open_writer(cfg) ?? 0
+            if db == 0 {
+                hub.local_ok.store(false, .Release)
+                std.sys.Stdio.eprintln("Local storage unavailable. Check storage.path and deployment identity.")
+                if finished { hub.failed.store(true, .Release); break }
+                sleep_ms(1000)
+                continue
+            }
+            refresh_blocks(db,hub)
+            restore_scores(db,hub,false,cfg.server)
+            hub.local_ok.store(true, .Release)
+        }
+        let now = std.sys.Clock.now()
+        if cfg.server && now >= sample {
+            let status = scalar(db,"SELECT batches||'/'||shares FROM journal_stats",.None) ?? ""
+            let info = status.split("/")
+            if info.len() == 2 {
+                hub.journal_batches.store(std.num.parse_u64(info[0]) ?? 0,.Relaxed)
+                hub.journal_shares.store(std.num.parse_u64(info[1]) ?? 0,.Relaxed)
+            }
+            sample = now + SECOND
+        }
+        if now >= cleanup {
+            if !cfg.server { let _ = try expire(cfg, db, wall_seconds()) }
+            cleanup = now + 3600*SECOND
+        }
+        if batch.blocks.is_empty() {
+            if hub.blocks.try_recv() is .Ok(block) {
+                batch.pending = block.pending
+                batch.blocks.push(move block.found)
+            }
+        }
+        let empty = false
+        if batch.count < capacity && batch.blocks.is_empty() && batch.templates.len() < 4 {
+            let item = if finished { hub.persist.try_recv().ok() } else { hub.persist.recv_timeout(10000000).ok() }
+            if move item is .Some(e) {
+                if batch.since == 0 { batch.since = now }
+                match move e {
+                    .Accepted(share) => {
+                        hub.high_scores.with { mut b => b.record(share) }
+                        if (try batch.add(cfg,move share)).is_err() {
+                            let _ = hub.missed_shares.fetch_add(1,.Relaxed)
+                            let _ = hub.missed.fetch_add(1,.Relaxed)
+                        }
+                    },
+                    .TemplateData(t) => batch.templates.push(move t),
+                    _ => {}
+                }
+            } else { empty = true }
+        }
+        if batch.count != 0 || !batch.templates.is_empty() || !batch.blocks.is_empty() {
+            if (finished && empty) || batch.count >= capacity || !batch.blocks.is_empty() || !batch.templates.is_empty() ||
+                    now-batch.since >= interval {
+                // The batch retains its snapshot through I/O failure and retry.
+                let snapshot = hub.high_scores.with { mut b => b.snapshot() }
+                if snapshot != "" { batch.scores = move snapshot }
+                if (try batch.save(cfg, db)).is_err() {
+                    hub.local_ok.store(false, .Release)
+                    Native.db_close(db)
+                    db = 0
+                    if finished { hub.failed.store(true, .Release); break }
+                    sleep_ms(500)
+                    continue
+                }
+                if !batch.pending.is_empty() { let _ = hub.retry_bytes.fetch_sub(batch.pending.len(),.Release) }
+                if !batch.blocks.is_empty() { refresh_blocks(db,hub) }
+                batch = Batch { origin: hub.run_id, sequence: batch.sequence+1 }
+            }
+        } else if finished && empty { break }
+    }
+    hub.writer_done.store(true, .Release)
+}

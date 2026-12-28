@@ -1,0 +1,17 @@
+# Optional separate Noise listener. Mount only the private authority file.
+services:
+  pool:
+    environment:
+      POOL_STRATUM_SV2_LISTEN: "0.0.0.0:${POOL_SV2_PORT:-34254}"
+      POOL_STRATUM_SV2_AUTHORITY_KEY: /run/solo-sv2.key
+      POOL_STRATUM_SV2_MAX_CHANNELS:
+      POOL_WEB_SV2_ENDPOINT:
+    ports:
+      - "${POOL_SV2_BIND:-127.0.0.1}:${POOL_SV2_PORT:-34254}:${POOL_SV2_PORT:-34254}"
+    volumes:
+      - type: bind
+        source: "${POOL_SV2_KEY:?set the private SV2 authority file}"
+        target: /run/solo-sv2.key
+        read_only: true
+        bind:
+          create_host_path: false

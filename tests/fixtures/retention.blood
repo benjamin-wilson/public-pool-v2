@@ -1,0 +1,67 @@
+namespace public_pool
+
+// The retention tests use the server's journal writer and COPY transport.
+// One fixture batch contains at most five shares per worker.
+const VERSION: str = "retention-test"
+const FIXTURE_WORKERS: u64 = 12
+
+priv fn fixture_share(start: u64, turn: u64, worker: u64) -> Share needs { Native } {
+    let extra1 = hex32(worker.to_u32())
+    let counter = hex32((turn*FIXTURE_WORKERS+worker).to_u32())
+    let id = "$start-$extra1"
+    let digest = std.enc.hex_32(hash256("$id-$counter"))
+    let time = start+turn*30
+    Share {
+        miner: Miner { address: "fixture-$worker", worker: "rig-$worker",
+            session: id, agent: "retention", tls: false, started: start, extra1 },
+        at_us: time*1000000+worker*30000000/FIXTURE_WORKERS,
+        job: "$turn", template_id: "$start-$turn", credited: std.json.Number { text: "123456000000" },
+        actual: 123456.25, hash: digest, nonce: counter,
+        extra2: "00000000$counter", version: "20000000", ntime: hex32(time.to_u32()), candidate: false
+    }
+}
+
+priv fn replay_fixture(start: u64, first: u64, turns: u64) needs { Native } fails { DbError } {
+    let cfg = Config { database: "window.sqlite3", postgres: "dbname=pp_ephemeral_history",
+        network: "regtest", server: true, raw_days: 14, minute_days: 7, ten_days: 90, hour_days: 730 }
+    if Native.pq_init() != 1 { fail DbError {} }
+    let local = open_writer(cfg)?
+    defer Native.db_close(local)
+    let pg = connect_server(cfg)?
+    defer Native.db_close(pg)
+    if turns > 0 {
+        if scalar(local, "SELECT count(*) FROM outbox", .None)? != "0" { fail DbError {} }
+        let origin = Native.random()
+        if origin == 0 { fail DbError {} }
+        let batch = Batch { origin, sequence: 1 }
+        for turn in first..(first+turns) {
+            for worker in 0..FIXTURE_WORKERS {
+                batch.add(cfg,fixture_share(start,turn,worker))?
+            }
+        }
+        batch.save(cfg,local)?
+    }
+    // With no new rows, replay only the captured or legacy batches.
+    while replicate_one(local,pg)? {}
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { Native } {
+        let args = std.os.args()
+        let host = std.sys.Env.var("PGHOST") ?? ""
+        if args.len() != 3 || !host.starts_with("/") || !host.contains("pp-history-") ||
+           (std.sys.Env.var("PGUSER") ?? "") != "pp_test" {
+            std.sys.Stdio.eprintln("Run this fixture through tests/retention.py")
+            return 2
+        }
+        let start = std.num.parse_u64(args[0]) ?? 0
+        let first = std.num.parse_u64(args[1]) ?? 6
+        let turns = std.num.parse_u64(args[2]) ?? 6
+        if start == 0 || start > 4000000000 || first > 5 || turns > 5 || first+turns > 5 { return 2 }
+        try { replay_fixture(start,first,turns)? } catch { _ => {
+            std.sys.Stdio.eprintln("Retention fixture failed")
+            return 1
+        } }
+        0
+    }
+}

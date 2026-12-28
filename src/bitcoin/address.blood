@@ -1,0 +1,113 @@
+namespace public_pool
+
+// Accept only network-matched scripts we know how to pay. Never resolve names
+// through a wallet or turn an invalid login into a default payout.
+fn payment_script(address: str, network: str) -> Vec<u8> needs { Native } fails { Malformed } {
+    if address.len() < 14 || address.len() > 90 { fail Malformed { at: 0 } }
+    for i in 0..address.len() {
+        if address.byte(i) < 33 || address.byte(i) > 126 { fail Malformed { at: i } }
+    }
+    let hrp = if network == "mainnet" { "bc" } else if network == "regtest" { "bcrt" } else { "tb" }
+    if std.text.ascii_lower_str(address).starts_with("${hrp}1") {
+        return witness_script(address, hrp)?
+    }
+    legacy_script(address, network == "mainnet")?
+}
+
+priv fn legacy_script(address: str, mainnet: bool) -> Vec<u8> needs { Native } fails { Malformed } {
+    if address.len() > 35 { fail Malformed { at: 0 } }
+    let alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    let raw = [0u8; 25]
+    let leading = 0u64
+    for i in 0..address.len() {
+        let c = address.byte(i)
+        if i == leading && c == '1' { leading += 1 }
+        let digit = 0u64
+        while digit < 58 && alphabet.byte(digit) != c { digit += 1 }
+        if digit == 58 { fail Malformed { at: i } }
+        let carry = digit
+        for j in 0..25 {
+            carry += raw[24-j].to_u64() * 58
+            raw[24-j] = carry.to_u8()
+            carry = carry >> 8
+        }
+        if carry != 0 { fail Malformed { at: i } }
+    }
+    let zeroes = 0u64
+    while zeroes < 25 && raw[zeroes] == 0 { zeroes += 1 }
+    if leading != zeroes { fail Malformed { at: 0 } }
+    let check = hash256(raw[0..21])
+    for i in 0..4 {
+        if check[i] != raw[21+i] { fail Malformed { at: 21+i } }
+    }
+    let b = std.bytes.Bytes.new()
+    if raw[0] == (if mainnet { 0 } else { 111 }) {
+        b.push_bytes([0x76, 0xa9, 20])
+        b.push_bytes(raw[1..21])
+        b.push_bytes([0x88, 0xac])
+    } else if raw[0] == (if mainnet { 5 } else { 196 }) {
+        b.push_bytes([0xa9, 20])
+        b.push_bytes(raw[1..21])
+        b.push_byte(0x87)
+    } else { fail Malformed { at: 0 } }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn polymod_step(previous: u32, v: u8) -> u32 {
+    let generators = [0x3b6a57b2u32, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+    let next = ((previous & 0x1ffffff) << 5) ^ v.to_u32()
+    for i in 0..5 {
+        if ((previous >> (25 + i).to_u32()) & 1) != 0 { next = next ^ generators[i] }
+    }
+    next
+}
+
+priv fn witness_script(address: str, hrp: str) -> Vec<u8> fails { Malformed } {
+    let lower = std.text.ascii_lower_str(address)
+    if address != lower && address != std.text.ascii_upper_str(address) { fail Malformed { at: 0 } }
+    let check = 1u32
+    for i in 0..hrp.len() { check = polymod_step(check, hrp.byte(i) >> 5) }
+    check = polymod_step(check, 0)
+    for i in 0..hrp.len() { check = polymod_step(check, hrp.byte(i) & 31) }
+    let abc = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    let version = 0u8
+    let acc = 0u32
+    let bits = 0u32
+    let result: Vec<u8> = [0, 0]
+    for i in (hrp.len()+1)..lower.len() {
+        let digit = 0u64
+        while digit < 32 && abc.byte(digit) != lower.byte(i) { digit += 1 }
+        if digit == 32 { fail Malformed { at: i } }
+        check = polymod_step(check, digit.to_u8())
+        if i == hrp.len()+1 { version = digit.to_u8() }
+        else if i < lower.len()-6 {
+            acc = (acc << 5) | digit.to_u32()
+            bits += 5
+            if bits >= 8 {
+                bits -= 8
+                result.push((acc >> bits).to_u8())
+            }
+        }
+    }
+    if bits >= 5 || (acc & ((1u32 << bits) - 1)) != 0 { fail Malformed { at: 0 } }
+    let n = result.len()-2
+    if version == 0 && check == 1 && (n == 20 || n == 32) { result[0] = 0 }
+    else if version == 1 && check == 0x2bc830a3 && n == 32 { result[0] = 0x51 }
+    else { fail Malformed { at: 0 } }
+    result[1] = n.to_u8()
+    result
+}
+
+test "legacy, witness, network and checksum verification" {
+    provide { Native } {
+        let genesis = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+        assert std.enc.hex_str(payment_script(genesis, "mainnet")?) == "76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac"
+        assert payment_script("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", "mainnet")?.len() == 23
+        let address = "tb1qumezefzdeqqwn5zfvgdrhxjzc5ylr39uhuxcz4"
+        assert payment_script(address, "testnet4")?.len() == 22
+        assert (try payment_script(address, "regtest")).is_err()
+        assert (try payment_script(genesis, "signet")).is_err()
+        assert (try payment_script("tb1qUmezefzdeqqwn5zfvgdrhxjzc5ylr39uhuxcz4", "signet")).is_err()
+        assert (try payment_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb", "mainnet")).is_err()
+    }
+}

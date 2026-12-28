@@ -1,0 +1,281 @@
+namespace public_pool
+
+// Fixed categories only. Workers accumulate locally and publish with their
+// existing snapshots. No miner strings, locks or storage on the submit path.
+@derive(std.Json)
+struct AuthFailures {
+    unsubscribed: u64 = 0
+    parameters: u64 = 0
+    login: u64 = 0
+    password: u64 = 0
+    difficulty: u64 = 0
+    worker: u64 = 0
+    address: u64 = 0
+    unavailable: u64 = 0
+}
+
+fn AuthFailures.add(mut total: AuthFailures, r: AuthFailures) {
+    total.unsubscribed += r.unsubscribed
+    total.parameters += r.parameters
+    total.login += r.login
+    total.password += r.password
+    total.difficulty += r.difficulty
+    total.worker += r.worker
+    total.address += r.address
+    total.unavailable += r.unavailable
+}
+
+@derive(Copy)
+enum AuthIssue { Unsubscribed, Parameters, Login, Password, Difficulty, Worker, Address, Unavailable }
+
+fn AuthFailures.record(mut total: AuthFailures, issue: AuthIssue) {
+    match issue {
+        .Unsubscribed => { total.unsubscribed += 1 },
+        .Parameters => { total.parameters += 1 },
+        .Login => { total.login += 1 },
+        .Password => { total.password += 1 },
+        .Difficulty => { total.difficulty += 1 },
+        .Worker => { total.worker += 1 },
+        .Address => { total.address += 1 },
+        .Unavailable => { total.unavailable += 1 },
+    }
+}
+
+@derive(std.Json)
+struct LoginTimeouts {
+    silent: u64 = 0
+    partial: u64 = 0
+    unsubscribed: u64 = 0
+    subscribed: u64 = 0
+    rejected: u64 = 0
+}
+
+fn LoginTimeouts.add(mut total: LoginTimeouts, r: LoginTimeouts) {
+    total.silent += r.silent
+    total.partial += r.partial
+    total.unsubscribed += r.unsubscribed
+    total.subscribed += r.subscribed
+    total.rejected += r.rejected
+}
+
+@derive(std.Json)
+struct InvalidShares {
+    parameters: u64 = 0
+    login: u64 = 0
+    job_id: u64 = 0
+    extranonce: u64 = 0
+    ntime: u64 = 0
+    nonce: u64 = 0
+    version: u64 = 0
+    history_limit: u64 = 0
+    internal: u64 = 0
+}
+
+fn InvalidShares.add(mut total: InvalidShares, r: InvalidShares) {
+    total.parameters += r.parameters
+    total.login += r.login
+    total.job_id += r.job_id
+    total.extranonce += r.extranonce
+    total.ntime += r.ntime
+    total.nonce += r.nonce
+    total.version += r.version
+    total.history_limit += r.history_limit
+    total.internal += r.internal
+}
+
+@derive(Copy)
+enum ShareIssue { Parameters, Login, JobId, Extranonce, Ntime, Nonce, Version, HistoryLimit, Internal }
+
+fn InvalidShares.record(mut total: InvalidShares, issue: ShareIssue) {
+    match issue {
+        .Parameters => { total.parameters += 1 },
+        .Login => { total.login += 1 },
+        .JobId => { total.job_id += 1 },
+        .Extranonce => { total.extranonce += 1 },
+        .Ntime => { total.ntime += 1 },
+        .Nonce => { total.nonce += 1 },
+        .Version => { total.version += 1 },
+        .HistoryLimit => { total.history_limit += 1 },
+        .Internal => { total.internal += 1 },
+    }
+}
+
+@derive(std.Json)
+struct FirstShares {
+    waiting: u64 = 0
+    under_15s: u64 = 0
+    from_15s: u64 = 0
+    from_60s: u64 = 0
+    from_120s: u64 = 0
+    closed_without_share: u64 = 0
+}
+
+fn FirstShares.add(mut total: FirstShares, r: FirstShares) {
+    total.waiting += r.waiting
+    total.under_15s += r.under_15s
+    total.from_15s += r.from_15s
+    total.from_60s += r.from_60s
+    total.from_120s += r.from_120s
+    total.closed_without_share += r.closed_without_share
+}
+
+// Keep a single monotonic timestamp only until this session's first accepted
+// share. A later retarget must never restart the clock.
+fn FirstShares.accept(mut total: FirstShares, mut s: Session, now: u64) {
+    let .Some(start) = s.awaiting_share else { return }
+    s.awaiting_share = .None
+    total.waiting -= 1
+    let elapsed = std.num.max(now,start) - start
+    if elapsed < 15*SECOND { total.under_15s += 1 }
+    else if elapsed < 60*SECOND { total.from_15s += 1 }
+    else if elapsed < 120*SECOND { total.from_60s += 1 }
+    else { total.from_120s += 1 }
+}
+
+fn LoginTimeouts.expired(mut total: LoginTimeouts, p: Peer) {
+    if p.session.auth_failed { total.rejected += 1 }
+    else if p.session.subscribed { total.subscribed += 1 }
+    else if p.saw_frame { total.unsubscribed += 1 }
+    else if !p.io.input.is_empty() { total.partial += 1 }
+    else { total.silent += 1 }
+}
+
+@derive(std.Json)
+struct Rejections {
+    unknown_job: u64 = 0
+    expired_job: u64 = 0
+    stale_tip: u64 = 0
+    duplicate: u64 = 0
+    low_difficulty: u64 = 0
+    invalid: u64 = 0
+}
+
+fn Rejections.add(mut total: Rejections, r: Rejections) {
+    total.unknown_job += r.unknown_job
+    total.expired_job += r.expired_job
+    total.stale_tip += r.stale_tip
+    total.duplicate += r.duplicate
+    total.low_difficulty += r.low_difficulty
+    total.invalid += r.invalid
+}
+
+@derive(std.Json)
+struct SessionCounts {
+    opened: u64 = 0
+    authorized: u64 = 0
+    failed_authorizations: u64 = 0
+    closed_before_auth: u64 = 0
+    closed_after_auth: u64 = 0
+    peer_or_read_error: u64 = 0
+    protocol_limit: u64 = 0
+    auth_timeout: u64 = 0
+    idle_timeout: u64 = 0
+    write_timeout: u64 = 0
+    write_failure: u64 = 0
+    setup_failure: u64 = 0
+    returned: u64 = 0
+}
+
+fn SessionCounts.add(mut total: SessionCounts, r: SessionCounts) {
+    total.opened += r.opened
+    total.authorized += r.authorized
+    total.failed_authorizations += r.failed_authorizations
+    total.closed_before_auth += r.closed_before_auth
+    total.closed_after_auth += r.closed_after_auth
+    total.peer_or_read_error += r.peer_or_read_error
+    total.protocol_limit += r.protocol_limit
+    total.auth_timeout += r.auth_timeout
+    total.idle_timeout += r.idle_timeout
+    total.write_timeout += r.write_timeout
+    total.write_failure += r.write_failure
+    total.setup_failure += r.setup_failure
+    total.returned += r.returned
+}
+
+@derive(Copy)
+enum CloseReason { Return, PeerOrReadError, ProtocolLimit, AuthTimeout, IdleTimeout, WriteTimeout, WriteFailure }
+
+struct Closing { token: u64, reason: CloseReason }
+
+fn WorkerReport.closed(mut r: WorkerReport, reason: CloseReason, authorized: bool) {
+    if authorized { r.sessions.closed_after_auth += 1 } else { r.sessions.closed_before_auth += 1 }
+    match reason {
+        .Return => { r.sessions.returned += 1; return },
+        .PeerOrReadError => { r.sessions.peer_or_read_error += 1; return },
+        .ProtocolLimit => { r.sessions.protocol_limit += 1 },
+        .AuthTimeout => { r.sessions.auth_timeout += 1 },
+        .IdleTimeout => { r.sessions.idle_timeout += 1 },
+        .WriteTimeout => { r.sessions.write_timeout += 1 },
+        .WriteFailure => { r.sessions.write_failure += 1 }
+    }
+    r.dropped += 1
+}
+
+@derive(std.Json)
+struct Refusals {
+    capacity: u64
+    offline: u64
+    event_pressure: u64
+    worker_queue: u64
+}
+
+fn refusals(hub: Hub) -> Refusals {
+    Refusals {
+        capacity: hub.over_limit.load(.Relaxed),
+        offline: hub.not_ready.load(.Relaxed),
+        event_pressure: hub.event_pressure.load(.Relaxed),
+        worker_queue: hub.lane_busy.load(.Relaxed)
+    }
+}
+
+test "diagnostics combine lanes independently of the current generation" {
+    provide { std.sys.Host, Native } {
+        let hub = create_hub(2, 123)
+        defer close_hub(move hub)
+        hub.generation.store(3,.Release)
+        hub.lanes[0].report.with { mut r =>
+            r.generation = 3
+            r.rejections.stale_tip = 1
+            r.rejections.low_difficulty = 2
+            r.closed(.PeerOrReadError,true)
+            r.closed(.ProtocolLimit,false)
+            r.closed(.WriteFailure,true)
+            r.closed(.WriteTimeout,true)
+        }
+        hub.lanes[1].report.with { mut r =>
+            r.generation = 2
+            r.rejections.low_difficulty = 3
+            r.closed(.AuthTimeout,false)
+            r.closed(.IdleTimeout,true)
+        }
+        let cfg = Config { server: true, limit: 100 }
+        let d = diagnostics(cfg,hub)
+        assert !d.return_available
+        cfg.binary_upstream = "127.0.0.1:3334"
+        assert diagnostics(cfg,hub).return_available
+        hub.return_before.store(1,.Release)
+        assert !diagnostics(cfg,hub).return_available
+        assert d.workers_reporting == 1 && d.dropped == 5
+        assert d.sessions.closed_before_auth == 2 && d.sessions.closed_after_auth == 4
+        assert d.sessions.write_failure == 1 && d.sessions.write_timeout == 1
+        assert d.sessions.auth_timeout == 1 && d.sessions.idle_timeout == 1
+        assert d.sessions.peer_or_read_error == 1 && d.sessions.protocol_limit == 1
+        assert d.rejections.stale_tip == 1 && d.rejections.low_difficulty == 5
+        assert !can_admit(cfg,hub)
+        hub.online.store(true,.Release)
+        hub.local_ok.store(true,.Release)
+        assert !can_admit(cfg,hub)
+        hub.pg_ok.store(true,.Release)
+        assert can_admit(cfg,hub)
+        hub.journal_shares.store(SHARE_WATERMARK,.Release)
+        assert !can_admit(cfg,hub)
+        hub.journal_shares.store(0,.Release)
+        hub.active.store(100,.Release)
+        assert !can_admit(cfg,hub)
+        hub.active.store(99,.Release)
+        hub.dispatch_errors.store(1,.Release)
+        assert !can_admit(cfg,hub)
+        assert route(cfg,hub,1,"/health/ready",0,0,0).code == 200
+        assert route(cfg,hub,1,"/health/admit",0,0,0).code == 503
+    }
+}

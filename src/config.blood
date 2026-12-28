@@ -1,0 +1,455 @@
+namespace public_pool
+
+// All modes use the same mining and validation code. Server mode enables
+// the TimescaleDB sink and makes a different default worker allocation.
+struct Config {
+    server: bool = false
+    network: str = "mainnet"
+    rpc: str = "http://127.0.0.1:8332"
+    auth: str = ""
+    cookie: str = ""
+    zmq: str = ""
+    longpoll_enabled: bool = true
+    ipc: str = ""
+    listen: str = "127.0.0.1:3333"
+    binary_upstream: str = ""
+    sv2_listen: str = ""
+    sv2_key: str = ""
+    sv2_pubkey: str = ""
+    sv2_limit: u64 = 1000
+    sv2_endpoint: str = ""
+    tls_listen: str = ""
+    cert: str = ""
+    key: str = ""
+    web: str = "127.0.0.1:8080"
+    metrics: bool = false
+    instance: str = ""
+    stratum_endpoint: str = ""
+    tls_endpoint: str = ""
+    workers: u64 = 1
+    limit: u64 = 1000
+    initial: str = "100000000000"
+    minimum: str = "100000"
+    share_seconds: u64 = 30
+    adaptive_suggestions: bool = false
+    idle_seconds: u64 = 900
+    fee: Fee = Fee {}
+    fee_address: str = ""
+    database: str = "pool.sqlite3"
+    postgres: str = ""
+    raw_days: u64 = 0
+    minute_days: u64 = 1
+    ten_days: u64 = 30
+    hour_days: u64 = 365
+    daily_days: u64 = 0
+}
+
+const SAMPLE: str = r#"# Public Pool V2. Use an accessible Bitcoin Core cookie or set
+# POOL_BITCOIN_USER and POOL_BITCOIN_PASSWORD in the environment.
+profile = "standalone"
+network = "mainnet"
+
+[bitcoin]
+rpc_url = "http://127.0.0.1:8332"
+cookie_file = ".cookie"
+# zmq_hashblock = "tcp://127.0.0.1:28332"
+# Each long poll occupies one Bitcoin Core RPC worker. When sharing a
+# small backend use ZMQ or IPC for prompt notification and disable it.
+# longpoll = "enabled"
+# Optional Bitcoin Core mining IPC on macOS and Linux.
+# ipc_socket = "/path/to/node.sock"
+
+[stratum]
+# Set to 0.0.0.0:3333 to accept LAN miners.
+listen = "127.0.0.1:3333"
+target_share_seconds = 30
+# idle_timeout_seconds = 900  # after authorization, 60 to 86400
+start_difficulty = 100000
+# "initial" keeps variable difficulty enabled after mining.suggest_difficulty.
+# suggested_difficulty = "fixed"
+# Quote very large settings to preserve every digit, e.g. "50000000000000000000".
+minimum_difficulty = 0.1
+# tls_listen = "0.0.0.0:3334"
+# certificate = "fullchain.pem"
+# private_key = "privkey.pem"
+# Generate a private authority once with public-pool sv2-keygen authority.key.
+# sv2_listen = "127.0.0.1:34254"
+# sv2_authority_key = "authority.key"
+# sv2_max_channels = 1000  # pool-wide, defaults to max_connections
+# With SV2 enabled, set listen above to "" to omit the V1 TCP socket.
+
+[operator]
+fee_basis_points = 0
+# address = "..."
+
+[web]
+listen = "127.0.0.1:8080"
+# Optional public display values for a pool behind a proxy.
+# instance = "Solo trial"
+# stratum_endpoint = "pool.example.org:3333"
+# tls_endpoint = "pool.example.org:4333"
+# sv2_endpoint = "pool.example.org:34254"
+# auto exposes /metrics only when the listener binds to a loopback IP.
+# metrics = "auto"  # auto, enabled or disabled
+
+[storage]
+path = "pool.sqlite3"
+# For the server profile set POOL_STORAGE_POSTGRES to a libpq connection string.
+# raw_days = 14
+"#
+
+@derive(Show)
+struct Invalid { message: str }
+
+// A TOML float decoded to f64 has already lost precision at high difficulty.
+// Use the validated source span for decimal and exponent tokens instead.
+priv fn difficulty_literal(text: str, key: str) -> str fails { Invalid } {
+    let .Ok(doc) = try toml.parse_cst_bytes_with(text,.V1_1) else { fail Invalid { message: "Invalid TOML" } }
+    for section in doc.sections {
+        for item in section.items {
+            if item is .Entry { entry } {
+                let keys = entry.keys
+                if (section.header_keys.len() == 1 && section.header_keys[0].name == "stratum" &&
+                    keys.len() == 1 && keys[0].name == key) ||
+                   (section.header_keys.is_empty() && keys.len() == 2 && keys[0].name == "stratum" && keys[1].name == key) {
+                    let span = entry.value_span
+                    return text[span.start..span.end].clone().replace("_","")
+                }
+                if section.header_keys.is_empty() && keys.len() == 1 && keys[0].name == "stratum" {
+                    if entry.value is .InlineTable { table } {
+                        for pair in table.entries {
+                            if pair.keys.len() == 1 && pair.keys[0].name == key {
+                                let span = pair.value_span
+                                return text[span.start..span.end].clone().replace("_","")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fail Invalid { message: "Use a quoted decimal for stratum.$key" }
+}
+
+priv fn options(text: str) -> Map<str,str> fails { Invalid } {
+    if text.len() > 1048576 { fail Invalid { message: "Configuration exceeds 1 MiB" } }
+    let root = try { toml.parse(text)? } catch { _ => fail Invalid { message: "Invalid TOML. Quote integers above the signed 64-bit range." } }
+    let .Table(entries) = move root else { fail Invalid { message: "Expected settings" } }
+    let result = Map.new<str,str>()
+    for item in entries {
+        if !ascii_name(item.key,64) || item.key.contains(".") || result.contains(item.key) {
+            fail Invalid { message: "Invalid or duplicate setting" }
+        }
+        if item.value is .Table(fields) {
+            if item.key != "bitcoin" && item.key != "stratum" && item.key != "operator" &&
+               item.key != "web" && item.key != "storage" { fail Invalid { message: "Unknown settings section" } }
+            for pair in fields {
+                let path = "${item.key}.${pair.key}"
+                if !ascii_name(pair.key,64) || pair.key.contains(".") || result.contains(path) {
+                    fail Invalid { message: "Invalid or duplicate option" }
+                }
+                let v = match pair.value {
+                    .Str(s) => s.clone(),
+                    .Int(n) => "$n",
+                    .Float(_) => {
+                        if path != "stratum.start_difficulty" && path != "stratum.minimum_difficulty" {
+                            fail Invalid { message: "Unexpected decimal value for $path" }
+                        }
+                        difficulty_literal(text,pair.key)?
+                    },
+                    _ => fail Invalid { message: "Expected number or string for $path" }
+                }
+                result.insert(path, v)
+            }
+        } else if item.value is .Str(s) { result.insert(item.key.clone(), s.clone()) }
+        else { fail Invalid { message: "Unknown setting ${item.key}" } }
+    }
+    result
+}
+
+priv fn setting(mut opts: Map<str,str>, key: str, fallback: str) -> str needs { std.sys.Env } fails { Invalid } {
+    let file = opts.remove(key)
+    let name = std.text.ascii_upper_str(key.replace(".", "_"))
+    let v = std.sys.Env.var("POOL_$name") ?? file ?? fallback.clone()
+    if !plain_text(v,4096) { fail Invalid { message: "Invalid or oversized value for $key" } }
+    v
+}
+
+priv fn number(mut opts: Map<str,str>, key: str, fallback: u64, min: u64, max: u64) -> u64 needs { std.sys.Env } fails { Invalid } {
+    let v = setting(mut opts, key, "$fallback")?
+    let n = bounded_uint(v,max) ?? std.u64.MAX
+    if n < min || n > max { fail Invalid { message: "$key must be in $min..$max" } }
+    n
+}
+
+priv fn rpc_endpoint(value: str) -> bool {
+    if !plain_text(value,4096) || !(value.starts_with("http://") || value.starts_with("https://")) { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c <= 32 || c == 127 || c == 92 { return false }
+    }
+    let .Ok(url) = try std.url.parse(value) else { return false }
+    !url.host.is_empty() && url.userinfo == "" && !url.fragment.is_some() && url.port != .Some(0) &&
+        !value.contains("@") && !url.host.contains("%")
+}
+
+priv fn zmq_endpoint(value: str) -> bool {
+    if value.is_empty() { return true }
+    if !plain_text(value,4096) { return false }
+    if value.starts_with("ipc://") { return value.len() > 6 && value.len() <= 109 }
+    if !value.starts_with("tcp://") { return false }
+    let .Ok(url) = try std.url.parse(value) else { return false }
+    !url.host.is_empty() && url.userinfo == "" && !url.fragment.is_some() && !value.contains("@") &&
+        !value.contains(" ") && !value.contains(";") && !value.contains("\\") &&
+        !url.query.is_some() && url.path == "" && (url.port ?? 0) > 0
+}
+
+// This overrides the display address only. Never use it to bind a socket,
+// authorize an HTTP request or choose a network destination.
+priv fn display_endpoint(value: str) -> bool {
+    if value.is_empty() { return true }
+    if value.starts_with("[") { return port_number(value) != 0 }
+    let parts = value.split(":")
+    if parts.len() != 2 || !ascii_name(parts[0],253) || parts[0].contains("_") ||
+        parts[1].len() > 5 || parts[1].starts_with("0") || (bounded_uint(parts[1],65535) ?? 0) == 0 {
+        return false
+    }
+    for label in parts[0].split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+    }
+    true
+}
+
+fn config(text: str, override_profile: str, cores: u64) -> Config needs { std.sys.Env, Native } fails { Invalid } {
+    let settings = options(text)?
+    let p = setting(mut settings, "profile", "standalone")?
+    let profile = if override_profile == "" { p } else { override_profile.clone() }
+    if profile != "server" && profile != "standalone" { fail Invalid { message: "Unknown profile" } }
+    let server = profile == "server"
+    let network = setting(mut settings, "network", "mainnet")?
+    let port = match network {
+        "mainnet" => "8332", "regtest" => "18443", "testnet4" => "48332", "signet" => "38332",
+        _ => fail Invalid { message: "Unknown Bitcoin network" }
+    }
+    let rpc = setting(mut settings, "bitcoin.rpc_url", "http://127.0.0.1:$port")?
+    if !rpc_endpoint(rpc) { fail Invalid { message: "Invalid bitcoin.rpc_url" } }
+    let user = setting(mut settings, "bitcoin.user", "")?
+    let pass = setting(mut settings, "bitcoin.password", "")?
+    let cookie = setting(mut settings, "bitcoin.cookie_file", "")?
+    if user.is_empty() != pass.is_empty() || (cookie.is_empty() && user.is_empty()) || user.contains(":") {
+        fail Invalid { message: "Configure bitcoin.cookie_file or bitcoin.user and bitcoin.password" }
+    }
+    let auth = if user.is_empty() { "" } else { "$user:$pass" }
+    if auth.len() > 8192 { fail Invalid { message: "RPC credentials too long" } }
+    let zmq = setting(mut settings, "bitcoin.zmq_hashblock", "")?
+    if !zmq_endpoint(zmq) {
+        fail Invalid { message: "Invalid ZMQ endpoint" }
+    }
+    let longpoll_enabled = match setting(mut settings, "bitcoin.longpoll", "enabled")? {
+        "enabled" => true,
+        "disabled" => false,
+        _ => fail Invalid { message: "Expected bitcoin.longpoll enabled or disabled" }
+    }
+    let ipc = setting(mut settings, "bitcoin.ipc_socket", "")?
+    if ipc != "" && (std.os.windows() || !ipc.starts_with("/") || ipc.len() > 103 || ipc.ends_with("/")) {
+        fail Invalid { message: "bitcoin.ipc_socket requires an absolute Unix socket path of at most 103 bytes on macOS or Linux" }
+    }
+    let listen = setting(mut settings, "stratum.listen", "127.0.0.1:3333")?
+    let tls_listen = setting(mut settings, "stratum.tls_listen", "")?
+    let sv2_listen = setting(mut settings, "stratum.sv2_listen", "")?
+    let sv2_key = setting(mut settings, "stratum.sv2_authority_key", "")?
+    let sv2_endpoint = setting(mut settings, "web.sv2_endpoint", "")?
+    if (sv2_listen == "") != (sv2_key == "") || (sv2_listen != "" && std.os.windows()) {
+        fail Invalid { message: "Set both stratum.sv2_listen and stratum.sv2_authority_key on macOS or Linux" }
+    }
+    if !display_endpoint(sv2_endpoint) || (sv2_endpoint != "" && sv2_listen == "") {
+        fail Invalid { message: "web.sv2_endpoint requires host:port and a native SV2 listener" }
+    }
+    let binary_upstream = setting(mut settings, "stratum.binary_upstream", "")?
+    if binary_upstream != "" {
+        let parts = binary_upstream.split(".")
+        let second = if parts.len()==4 { bounded_uint(parts[1],255) ?? 0 } else { 0u64 }
+        if std.os.windows() || !server || port_number(binary_upstream)==0 || binary_upstream==listen ||
+           binary_upstream==tls_listen || !(binary_upstream.starts_with("127.") || binary_upstream.starts_with("10.") ||
+           binary_upstream.starts_with("192.168.") || (binary_upstream.starts_with("172.") && second>=16 && second<=31)) ||
+           (binary_upstream.starts_with("127.") && port_number(binary_upstream)==port_number(listen)) {
+            fail Invalid { message: "Use a separate private IPv4 original pool for server binary traffic" }
+        }
+    }
+    let cert = setting(mut settings, "stratum.certificate", "")?
+    let key = setting(mut settings, "stratum.private_key", "")?
+    let web = setting(mut settings, "web.listen", "127.0.0.1:8080")?
+    let instance = setting(mut settings, "web.instance", "")?
+    if instance != "" && (instance != instance.trim() || !ascii_name(instance.replace(" ","-"),32)) {
+        fail Invalid { message: "Use a short instance name with letters, numbers, spaces, dots, dashes or underscores" }
+    }
+    let stratum_endpoint = setting(mut settings, "web.stratum_endpoint", "")?
+    if !display_endpoint(stratum_endpoint) { fail Invalid { message: "Expected web.stratum_endpoint host:port" } }
+    let tls_endpoint = setting(mut settings, "web.tls_endpoint", "")?
+    if !display_endpoint(tls_endpoint) { fail Invalid { message: "Expected web.tls_endpoint host:port" } }
+    if tls_endpoint != "" && tls_listen == "" {
+        fail Invalid { message: "Set stratum.tls_listen before advertising web.tls_endpoint" }
+    }
+    let metrics = match setting(mut settings, "web.metrics", "auto")? {
+        "auto" => web.starts_with("127.") || web.starts_with("[::1]:"),
+        "enabled" => true,
+        "disabled" => false,
+        _ => fail Invalid { message: "Expected auto, enabled or disabled for web.metrics" }
+    }
+    if tls_listen != "" && (cert.is_empty() || key.is_empty()) {
+        fail Invalid { message: "TLS requires a certificate and private key" }
+    }
+    for addr in [listen.clone(), web.clone(), tls_listen.clone(), sv2_listen.clone()] {
+        if addr != "" && port_number(addr) == 0 {
+            fail Invalid { message: "Expected numeric listener IP:port" }
+        }
+    }
+    if listen == "" && (sv2_listen == "" || stratum_endpoint != "" || binary_upstream != "") {
+        fail Invalid { message: "Omitting V1 TCP requires native SV2, no TCP display endpoint and no relay" }
+    }
+    if web == "" || listen == web || (listen != "" && listen == tls_listen) || web == tls_listen ||
+       (sv2_listen != "" && (sv2_listen == listen || sv2_listen == tls_listen ||
+           sv2_listen == web || sv2_listen == binary_upstream)) {
+        fail Invalid { message: "Configure distinct Stratum and web listeners" }
+    }
+    let default_workers = if server { std.num.clamp(cores, 1, 128) } else { 1 }
+    let workers = number(mut settings, "stratum.workers", default_workers, 1, 128)?
+    let limit = number(mut settings, "stratum.max_connections", if server { 100000 } else { 1000 }, workers, 1000000)?
+    let sv2_limit = number(mut settings, "stratum.sv2_max_channels", limit, 1, 1000000)?
+    let share_seconds = number(mut settings, "stratum.target_share_seconds", 30, 1, 600)?
+    let adaptive_suggestions = match setting(mut settings, "stratum.suggested_difficulty", "fixed")? {
+        "fixed" => false,
+        "initial" => true,
+        _ => fail Invalid { message: "Expected stratum.suggested_difficulty fixed or initial" }
+    }
+    let idle_seconds = number(mut settings, "stratum.idle_timeout_seconds", 900, 60, 86400)?
+    let initial = difficulty_units(setting(mut settings, "stratum.start_difficulty", "100000")?)
+    let minimum = difficulty_units(setting(mut settings, "stratum.minimum_difficulty", "0.1")?)
+    if minimum == "" || less_micro(initial,minimum) { fail Invalid { message: "Invalid minimum or starting difficulty" } }
+    let bps = number(mut settings, "operator.fee_basis_points", 0, 0, 9999)?
+    let fee_address = setting(mut settings, "operator.address", "")?
+    let script = if bps > 0 {
+        try { payment_script(fee_address, network)? } catch { _ => fail Invalid { message: "Invalid operator payout address" } }
+    } else { Vec.new<u8>() }
+    let database = setting(mut settings, "storage.path", "pool.sqlite3")?
+    let postgres = setting(mut settings, "storage.postgres", "")?
+    if database.is_empty() || (server && postgres.is_empty()) {
+        fail Invalid { message: "Set storage.path and, for server mode, storage.postgres" }
+    }
+    let raw_days = number(mut settings, "storage.raw_days", if server { 14 } else { 0 }, if server { 1 } else { 0 }, 3650)?
+    let minute_days = number(mut settings, "storage.minute_days", if server { 7 } else { 1 }, 1, 3650)?
+    let ten_days = number(mut settings, "storage.ten_minute_days", if server { 90 } else { 30 }, 1, 3650)?
+    let hour_days = number(mut settings, "storage.hour_days", if server { 730 } else { 365 }, if server { 3 } else { 1 }, 36500)?
+    let daily_days = number(mut settings, "storage.daily_days", 0, 0, 36500)?
+    if settings.len() > 0 { fail Invalid { message: "Unknown option ${settings.keys_view()[0]}" } }
+    Config { server, network, rpc, auth, cookie, zmq, longpoll_enabled, ipc, listen, binary_upstream, tls_listen, cert, key, web, metrics, instance, stratum_endpoint, tls_endpoint, workers,
+        sv2_listen, sv2_key, sv2_endpoint, sv2_limit,
+        limit, initial, minimum, share_seconds, adaptive_suggestions, idle_seconds, fee: Fee { bps, script }, fee_address, database, postgres,
+        raw_days, minute_days, ten_days, hour_days, daily_days }
+}
+
+test "sample settings, explicit server dependencies and invalid fee" {
+    provide { std.sys.Env.Empty, Native } {
+        let c = config(SAMPLE, "", 8)?
+        assert !c.server && c.workers == 1 && c.raw_days == 0 && c.minimum == "100000"
+        assert c.longpoll_enabled
+        assert !c.adaptive_suggestions
+        let marker = "# suggested_difficulty = \"fixed\""
+        assert config(SAMPLE.replace(marker,"suggested_difficulty = \"initial\""), "", 1)?.adaptive_suggestions
+        assert (try config(SAMPLE.replace(marker,"suggested_difficulty = \"other\""), "", 1)).is_err()
+        assert !config(SAMPLE.replace("# longpoll = \"enabled\"", "longpoll = \"disabled\""), "", 1)?.longpoll_enabled
+        assert (try config(SAMPLE.replace("# longpoll = \"enabled\"", "longpoll = \"unknown\""), "", 1)).is_err()
+        assert c.metrics
+        let external = SAMPLE.replace("127.0.0.1:8080","0.0.0.0:8080")
+        assert !config(external,"",1)?.metrics
+        let opted_in = external.replace("# metrics = \"auto\"", "metrics = \"enabled\"")
+        assert config(opted_in,"",1)?.metrics
+        assert (try config(SAMPLE, "server", 8)).is_err()
+        assert (try config(SAMPLE.replace("fee_basis_points = 0", "fee_basis_points = 10"), "", 8)).is_err()
+        let server = config("${SAMPLE}\npostgres = \"dbname=pool\"", "server", 8)?
+        assert server.workers == 8 && server.raw_days == 14
+    }
+}
+
+test "reject ambiguous endpoints, unknown fields and unusable listener ports" {
+    provide { std.sys.Env.Empty, Native } {
+        for url in ["http://", "ftp://127.0.0.1", "http://pool:pwd@localhost",
+            "http://host:0", "http://host:70000", "http://host/ bad", "http://host#fragment"] {
+            assert !rpc_endpoint(url)
+        }
+        assert rpc_endpoint("https://[::1]:8332/proxy")
+        assert rpc_endpoint("http://bitcoind:8332")
+        assert zmq_endpoint("tcp://127.0.0.1:28332") && zmq_endpoint("tcp://node:1")
+        assert !zmq_endpoint("tcp://") && !zmq_endpoint("ipc://") && !zmq_endpoint("tcp://host:0")
+        assert (try config(SAMPLE.replace("3333", "0"), "", 1)).is_err()
+        assert (try config(SAMPLE.replace("# ipc_socket = \"/path/to/node.sock\"", "ipc_socket = \"tcp://localhost:3333\""),"",1)).is_err()
+        if !std.os.windows() {
+            assert config(SAMPLE.replace("# ipc_socket", "ipc_socket"),"",1)?.ipc == "/path/to/node.sock"
+        }
+        assert (try config(SAMPLE.replace("3333", "8080"), "", 1)).is_err()
+        assert (try config("${SAMPLE}\nraw_day=9", "", 1)).is_err()
+        assert (try config(SAMPLE.replace("100000", "-1"), "", 1)).is_err()
+    }
+}
+
+test "TOML numeric difficulty preserves the original decimal through target one" {
+    provide { std.sys.Env.Empty, Native } {
+        let base = "[bitcoin]\ncookie_file='test'\n[stratum]\nstart_difficulty="
+        let exa = "50000000000000000000000001"
+        assert config("${base}5.0000000000000000000000001e19","",1)?.initial == exa
+        assert config("${base}50_000_000_000_000_000_000.000_001","",1)?.initial == exa
+        assert config("${base}\"${decimal_difficulty(MAX_MICRO)}\"","",1)?.initial == MAX_MICRO
+        assert config("bitcoin.cookie_file='test'\nstratum.start_difficulty=5e19","",1)?.initial == difficulty_units("5e19")
+        assert config("bitcoin.cookie_file='test'\nstratum={start_difficulty=5e19}","",1)?.initial == difficulty_units("5e19")
+        for bad in ["'2.696e67'", "0.0", "'1e-100'", "nan", "inf", "'-1'"] {
+            assert (try config("$base$bad","",1)).is_err()
+        }
+        for bad in ["[unknown]", "['storage.path']", "\"storage.path\"='test'", "\"bad\\nkey\"='value'"] {
+            assert (try config("$bad\n$SAMPLE","",1)).is_err()
+        }
+        assert port_number("[::1]:65535") == 65535 && port_number("127.0.0.1:65536") == 0
+        assert port_number("127.0.0.1:18446744073709551617") == 0
+    }
+}
+
+test "binary forwarding only accepts a private original server" {
+    provide { std.sys.Env.Empty, Native } {
+        let base = "bitcoin.cookie_file='test'\nstorage.postgres='dbname=pool'\nstratum.binary_upstream="
+        assert (try config("${base}'10.0.0.2:3333'","standalone",2)).is_err()
+        for bad in ["127.0.0.1:3333", "0.0.0.0:3333", "172.32.1.1:80", "10.invalid:4000",
+                "1.1.1.1:3333","10.23.4.5:0","10.23.4.5:65536","[::1]:9001"] {
+            assert (try config("${base}'$bad'","server",2)).is_err()
+        }
+        if !std.os.windows() {
+            for ok in ["127.0.0.1:3334","10.23.4.5:3333","172.17.0.1:3333","192.168.1.1:1234"] {
+                assert config("${base}'$ok'","server",2)?.binary_upstream == ok
+            }
+        }
+    }
+}
+
+test "operator dashboard endpoint and idle limits are validated independently of listeners" {
+    provide { std.sys.Env.Empty, Native } {
+        let sample = SAMPLE.replace("# idle_timeout_seconds = 900","idle_timeout_seconds = 3600")
+            .replace("# instance =", "instance =").replace("# stratum_endpoint =", "stratum_endpoint =")
+        let c = config(sample, "", 4)?
+        assert c.instance == "Solo trial" && c.stratum_endpoint == "pool.example.org:3333"
+        assert c.tls_endpoint == ""
+        let public_tls = sample.replace("# tls_endpoint =", "tls_endpoint =")
+        assert (try config(public_tls,"",4)).is_err()
+        let enabled = public_tls.replace("# tls_listen =", "tls_listen =")
+            .replace("# certificate =", "certificate =").replace("# private_key =", "private_key =")
+        let secure = config(enabled,"",4)?
+        assert secure.tls_endpoint == "pool.example.org:4333" && secure.tls_listen == "0.0.0.0:3334"
+        assert (try config(enabled.replace("pool.example.org:4333","private@host:4333"),"",4)).is_err()
+        assert c.idle_seconds == 3600 && c.listen == "127.0.0.1:3333"
+        assert display_endpoint("[::1]:3333") && display_endpoint("127.0.0.1:5555")
+        for value in ["host",":3333","host:0","host:0001","host:65536","a..b:3333","-a:3333",
+            "a_x:3333","a:3333/","x?y:80","abc@x:80","http://host:80","bad:18446744073709551617"] {
+            assert !display_endpoint(value)
+        }
+        assert (try config(sample.replace("Solo trial","<script>"),"",4)).is_err()
+        assert (try config(sample.replace("3600","86401"),"",4)).is_err()
+        assert (try config(sample.replace("3600","0"),"",4)).is_err()
+    }
+}

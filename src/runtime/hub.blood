@@ -1,0 +1,255 @@
+namespace public_pool
+
+const SECOND: u64 = 1000000000
+const JOB_TTL: u64 = 300000000000
+const JOB_LIMIT: u64 = 32
+// Only actual network solutions enter this queue. A very easy private
+// network can still produce them faster than Core can process them.
+const CANDIDATE_LIMIT: u64 = 256
+const RETRY_BYTES: u64 = 67108864
+const BLOCK_UPDATES: u64 = 4096
+
+fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / SECOND
+}
+
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms.to_i64()*1000000 })
+}
+
+struct Pending { raw: i32, tls: bool, sv2: bool = false }
+struct TipHint { source: str = "", hash: str = "" }
+
+struct Candidate {
+    payload: u64
+    hash: str
+    address: str
+    worker: str
+    height: u64
+    reward: u64
+    block_header: Vec<u8>
+    coinbase: Vec<u8>
+}
+
+// Hold the transaction list once for all consecutive identical templates.
+// Archive entries, worker job books and queued solutions each take a reference
+// under the archive mutex. A tip change cannot invalidate a queued solution.
+struct Payload {
+    transactions: str
+    count: u64
+    refs: u64 = 1
+}
+
+struct Archive {
+    items: Vec<Template> = []
+    payloads: Map<u64,Payload> = Map.new<u64,Payload>()
+    published_us: u64 = 0
+    rpc_us: u64 = 0
+    build_us: u64 = 0
+    source: str = ""
+}
+
+fn Archive.pin(mut a: Archive, key: u64) -> bool {
+    let .Some(i) = a.payloads.index_of_opt(key) else { return false }
+    a.payloads.with_value_mut(i) { mut p => p.refs += 1 }
+    true
+}
+
+fn Archive.unpin(mut a: Archive, key: u64) {
+    let .Some(i) = a.payloads.index_of_opt(key) else { return }
+    let unused = false
+    a.payloads.with_value_mut(i) { mut p =>
+        p.refs -= 1
+        unused = p.refs == 0
+    }
+    if unused { let _ = a.payloads.remove(key) }
+}
+
+fn Archive.append(mut a: Archive, move next: Template) {
+    let now = next.work.published_ns
+    let key = next.work.generation
+    if !a.items.is_empty() {
+        let previous = a.items[a.items.len()-1].work.payload
+        if a.payloads.get_view(previous) is .Some(body) {
+            if body.count == next.count && body.transactions == next.transactions { key = previous }
+        }
+    }
+    next.work.payload = key
+    if !a.pin(key) {
+        a.payloads.insert(key, Payload { count: next.count, transactions: std.mem.replace(mut next.transactions, "") })
+    } else { next.transactions = "" }
+    while !a.items.is_empty() && (a.items.len() >= JOB_LIMIT || now-a.items[0].work.published_ns > JOB_TTL) {
+        let .Ok(old) = try a.items.remove(0) else { break }
+        a.unpin(old.work.payload)
+    }
+    a.items.push(move next)
+}
+
+fn Archive.serialize(a: Archive, key: u64, block_header: [u8], coinbase: [u8]) -> str {
+    let .Some(body) = a.payloads.get_view(key) else { return "" }
+    assemble_block(body.count,body.transactions,block_header,coinbase)
+}
+
+struct WorkerReport {
+    sv2: Sv2Counts = Sv2Counts {}
+    auth_failures: AuthFailures = AuthFailures {}
+    login_timeouts: LoginTimeouts = LoginTimeouts {}
+    invalid_shares: InvalidShares = InvalidShares {}
+    first_shares: FirstShares = FirstShares {}
+    rejections: Rejections = Rejections {}
+    sessions: SessionCounts = SessionCounts {}
+    connections: u64 = 0
+    dropped: u64 = 0
+    rejected: u64 = 0
+    stale: u64 = 0
+    accepted: u64 = 0
+    generation: u64 = 0
+    first_us: u64 = 0
+    last_us: u64 = 0
+    sent: u64 = 0
+    delays: [u32; 512] = [0u32; 512]
+}
+
+linear struct Lane {
+    waker: Mutex<Option<std.sys.Waker>>
+    pending: std.sync.Channel<Pending>
+    report: Mutex<WorkerReport>
+}
+
+linear struct Hub {
+    lanes: Vec<Lane>
+    archive: Mutex<Archive>
+    history_queries: std.sync.Channel<HistoryQuery>
+    history_answers: std.sync.Channel<HistoryAnswer>
+    web_waker: Mutex<Option<std.sys.Waker>>
+    generation: Atomic<u64>
+    online: Atomic<bool>
+    active: Atomic<u64>
+    sv2_channels: Atomic<u64>
+    binary_pending: Atomic<u64>
+    binary_retries: Atomic<u64>
+    binary_recovered: Atomic<u64>
+    binary_active: Atomic<u64>
+    binary_total: Atomic<u64>
+    binary_failures: Atomic<u64>
+    return_before: Atomic<u64>
+    returning_lanes: Atomic<u64>
+    over_limit: Atomic<u64>
+    not_ready: Atomic<u64>
+    event_pressure: Atomic<u64>
+    lane_busy: Atomic<u64>
+    extranonce: Atomic<u64>
+    run_id: u64
+    candidates: std.sync.Channel<Candidate>
+    hints: std.sync.Channel<TipHint>
+    ipc_online: Atomic<bool>
+    ipc_notifications: Atomic<u64>
+    events: std.sync.Channel<Event>
+    blocks: std.sync.Channel<BlockUpdate>
+    recent_blocks: Mutex<str>
+    high_scores: Mutex<HighScores>
+    live: Mutex<Live>
+    persist: std.sync.Channel<Event>
+    writer_done: Atomic<bool>
+    stats_done: Atomic<bool>
+    submit_done: Atomic<bool>
+    recovery_done: Atomic<bool>
+    local_ok: Atomic<bool>
+    pg_ok: Atomic<bool>
+    workers_done: Atomic<u64>
+    missed: Atomic<u64>
+    missed_shares: Atomic<u64>
+    dispatch_errors: Atomic<u64>
+    missed_block_writes: Atomic<u64>
+    retry_bytes: Atomic<u64>
+    journal_batches: Atomic<u64>
+    journal_shares: Atomic<u64>
+    failed: Atomic<bool>
+}
+
+fn create_hub(count: u64, seed: u64) -> Hub {
+    let lanes = Vec.new_linear<Lane>()
+    for _ in 0..count {
+        lanes.push_linear(Lane {
+            waker: Mutex.new<Option<std.sys.Waker>>(.None),
+            pending: std.sync.Channel.new<Pending>(1024),
+            report: Mutex.new(WorkerReport {})
+        })
+    }
+    Hub {
+        lanes, archive: Mutex.new(Archive {}), generation: Atomic.new(0u64),
+        history_queries: std.sync.Channel.new<HistoryQuery>(32),
+        history_answers: std.sync.Channel.new<HistoryAnswer>(256),
+        web_waker: Mutex.new<Option<std.sys.Waker>>(.None),
+        binary_pending: Atomic.new(0u64), binary_retries: Atomic.new(0u64), binary_recovered: Atomic.new(0u64),
+        binary_active: Atomic.new(0u64), binary_total: Atomic.new(0u64),
+        binary_failures: Atomic.new(0u64), return_before: Atomic.new(0u64), returning_lanes: Atomic.new(0u64),
+        over_limit: Atomic.new(0u64), not_ready: Atomic.new(0u64),
+        event_pressure: Atomic.new(0u64), lane_busy: Atomic.new(0u64),
+        online: Atomic.new(false), active: Atomic.new(0u64), sv2_channels: Atomic.new(0u64),
+        extranonce: Atomic.new(0u64), run_id: seed, candidates: std.sync.Channel.new<Candidate>(CANDIDATE_LIMIT),
+        hints: std.sync.Channel.new<TipHint>(8),
+        ipc_online: Atomic.new(false), ipc_notifications: Atomic.new(0u64),
+        events: std.sync.Channel.new<Event>(1201024), blocks: std.sync.Channel.new<BlockUpdate>(BLOCK_UPDATES),
+        recent_blocks: Mutex.new(""),
+        high_scores: Mutex.new(HighScores {}),
+        live: Mutex.new(Live {}), persist: std.sync.Channel.new<Event>(51024),
+        writer_done: Atomic.new(false), stats_done: Atomic.new(false), submit_done: Atomic.new(false), recovery_done: Atomic.new(false),
+        local_ok: Atomic.new(false), pg_ok: Atomic.new(false),
+        missed_shares: Atomic.new(0u64), journal_batches: Atomic.new(0u64), journal_shares: Atomic.new(0u64),
+        dispatch_errors: Atomic.new(0u64), missed_block_writes: Atomic.new(0u64), retry_bytes: Atomic.new(0u64),
+        workers_done: Atomic.new(0u64), missed: Atomic.new(0u64), failed: Atomic.new(false)
+    }
+}
+
+fn dispatch_error(hub: Hub) {
+    let _ = hub.dispatch_errors.fetch_add(1,.Relaxed)
+    hub.failed.store(true,.Release)
+}
+
+fn close_hub(move hub: Hub) needs { std.sys.Net } {
+    let Hub { lanes, archive, candidates, hints, events, blocks, live, persist,
+        history_queries, history_answers, web_waker, recent_blocks, high_scores, .. } = move hub
+    std.sync.Channel.release(move history_queries)
+    std.sync.Channel.release(move history_answers)
+    let web = Mutex.into_inner(move web_waker)
+    if move web is .Some(handle) { std.sys.Waker.release(move handle) }
+    Vec.drain_with(move lanes) { move lane =>
+        let Lane { waker, pending, report } = move lane
+        let w = Mutex.into_inner(move waker)
+        if move w is .Some(handle) { std.sys.Waker.release(move handle) }
+        let _ = Mutex.into_inner(move report)
+        while true {
+            let .Ok(p) = pending.try_recv() else { break }
+            std.sys.Net.close_quiet(std.os.from_raw(p.raw))
+        }
+        std.sync.Channel.release(move pending)
+    }
+    let _ = Mutex.into_inner(move archive)
+    let _ = Mutex.into_inner(move recent_blocks)
+    let _ = Mutex.into_inner(move high_scores)
+    std.sync.Channel.release(move hints)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move blocks)
+    std.sync.Channel.release(move persist)
+    let _ = Mutex.into_inner(move live)
+    std.sync.Channel.release(move candidates)
+}
+
+fn wake(lane: Lane) {
+    lane.waker.with { mut w =>
+        if w is .Some(v) { v.wake() }
+    }
+}
+
+fn stop_error(hub: Hub, reason: str) needs { Native, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(reason)
+    hub.failed.store(true, .Release)
+    Native.stop()
+}
+
+fn latest(hub: Hub) -> Option<Work> {
+    hub.archive.with { mut a =>
+        if a.items.is_empty() { Option.None } else { Option.Some(a.items[a.items.len()-1].work.clone()) }
+    }
+}

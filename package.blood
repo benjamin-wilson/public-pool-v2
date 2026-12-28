@@ -1,0 +1,22 @@
+Package {
+    name: "public_pool"
+    version: "0.1.0"
+    entry: "public_pool.main"
+    toolchain: "0.0.25"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["pp_*"]
+        common: Link { c_sources: ["native/bridge.c"] }
+        macos: Link {
+            include_dirs: ["vendor/include"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["ssl", "crypto", "curl", "pp_sqlite"]
+        }
+        linux: Link {
+            include_dirs: ["vendor/include"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["ssl", "crypto", "curl", "pp_sqlite", "dl"]
+        }
+    }
+    deps: [Dep { name: "toml", source: .Blood }]
+}

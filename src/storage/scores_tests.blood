@@ -1,0 +1,111 @@
+namespace public_pool
+
+test "high scores use the complete hash, isolate device names and survive a snapshot" {
+    let b = HighScores {}
+    let one = "0000000000000000000000005e7225bfc4d6446cb7051913f5d02763914d47f3"
+    let two = "0000000000000000000000005e7225bfc4d6446cb7051913f5d02763914d47f2"
+    let best = difficulty(reversed(parse_hash(one)?))
+    assert best == difficulty(reversed(parse_hash(two)?))
+    b.offer("address-1",one,best,"bitaxe/BZM/hidden",200)
+    b.offer("address-2",two,best,"<script>",300)
+    b.offer("address-2",one,best,"another/worker",400)
+    assert b.rows.len() == 2 && b.rows[0].address == "address-2"
+    let page = b.render()
+    assert !page.contains("address-") && !page.contains("hidden") && !page.contains(one)
+    assert !page.contains("script") && !page.contains("worker")
+    let rows = std.json.decode<Vec<PublicScore>>(page)?
+    assert rows[0].at == 300 && rows[0].rank == 1 && rows[0].device == ""
+    assert rows[1].device == "Bitaxe" && rows[1].difficulty_micro == "50000000000000000000000000"
+    let saved = b.snapshot()
+    assert saved != "" && b.snapshot() == ""
+    let restored = HighScores {}
+    restored.merge(saved)
+    assert restored.render() == page
+    restored.merge("not JSON")
+    restored.offer("other","not a hash",best,"",1)
+    restored.offer("other",one,best,"",std.u64.MAX)
+    assert restored.render() == page
+}
+
+test "top ten evicts, de-duplicates across workers and preserves Base58 case" {
+    let b = HighScores {}
+    for i in 0..14 {
+        let share = sample_share(i,1)
+        share.miner.address = "address-$i"
+        share.hash = std.enc.hex_32([((18-i).to_u8());32])
+        share.actual = difficulty(reversed(parse_hash(share.hash)?))
+        b.record(share)
+    }
+    assert b.rows.len() == 10 && b.rows[9].address == "address-4"
+    assert b.rows[0].address == "address-13" && b.rows[0].at == 13
+    let next = sample_share(50,1)
+    next.miner.worker = "other"
+    next.miner.address = "address-6"
+    next.hash = std.enc.hex_32([1u8;32])
+    next.actual = difficulty(reversed(parse_hash(next.hash)?))
+    b.record(next)
+    assert b.rows.len() == 10 && b.rows[0].address == "address-6" && b.rows[0].at == 50
+    let _ = b.snapshot()
+    next.miner.address = "too-late"
+    next.hash = std.enc.hex_32([255u8;32])
+    b.record(next)
+    assert b.snapshot() == ""
+    let old = HighScores {}
+    old.offer("BC1ABC","",1.0,"",0)
+    old.offer("bc1abc","",2.0,"",0)
+    old.offer("1ABC","",3.0,"",0)
+    old.offer("1abc","",4.0,"",0)
+    assert old.rows.len() == 3 && old.rows[2].best == 2.0
+}
+
+test "score snapshots commit with their shares, survive raw expiry and reach the server journal" {
+    provide { Native } {
+        for server in [false,true] {
+            let cfg = Config { database: ":memory:", server, raw_days: if server { 14 } else { 0 } }
+            let db = open_writer(cfg)?
+            defer Native.db_close(db)
+            let b = HighScores {}
+            let s = sample_share(100,1)
+            s.hash = "0000000000000000000000000000000000000000000000000000000000000001"
+            s.actual = difficulty(reversed(parse_hash(s.hash)?))
+            b.record(s)
+            let batch = Batch { scores: b.snapshot() }
+            batch.add(cfg,move s)?
+            batch.save(cfg,db)?
+            expire(cfg,db,400*86400)?
+            assert scalar(db,"SELECT count(*) FROM accepted",.None)? == "0"
+            let records = scalar(db,"SELECT data FROM high_scores",.None)?
+            let restored = HighScores {}
+            restored.merge(records)
+            let view = std.json.decode<Vec<PublicScore>>(restored.render())?
+            assert view.len()==1 && view[0].difficulty_micro == MAX_MICRO
+            if server {
+                let meta = scalar(db,"SELECT data FROM outbox",.None)?
+                let data = scalar_bytes(db,"SELECT payload FROM outbox",.None)?
+                assert read_journal(meta,move data)?.scores
+            }
+        }
+    }
+}
+
+test "old worker maxima recover device and date only for a matching retained share" {
+    provide { Native } {
+        let cfg = Config { database: ":memory:", raw_days: 1 }
+        let db = open_writer(cfg)?
+        defer Native.db_close(db)
+        let s = sample_share(40,1)
+        s.hash = std.enc.hex_32([3u8;32])
+        let batch = Batch {}
+        batch.add(cfg,move s)?
+        batch.save(cfg,db)?
+        execute(db,"INSERT INTO records VALUES('other','w',85.0),('other','y',75.0)")?
+        let b = HighScores {}
+        b.merge(scalar(db,PREVIOUS_LOCAL_SCORES,.None)?)
+        assert b.rows.len()==2 && b.rows[0].best == 85.0 && b.rows[0].at == 0
+        assert b.rows[1].device == "test" && b.rows[1].at == 40
+        expire(cfg,db,400*86400)?
+        let legacy = HighScores {}
+        legacy.merge(scalar(db,PREVIOUS_LOCAL_SCORES,.None)?)
+        assert legacy.rows.len()==2 && legacy.rows[1].device == "" && legacy.rows[1].at == 0
+    }
+}

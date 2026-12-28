@@ -1,0 +1,197 @@
+namespace public_pool
+
+// Cache only the address-dependent part of the coinbase. Nothing in this
+// cache needs to be discarded on a new tip or on a fee/reward change.
+struct Payout { script: Vec<u8> = [], encoded: str = "" }
+
+struct Book {
+    works: Vec<Work> = []
+    payouts: Map<str,Payout> = Map.new<str,Payout>()
+    head: str = ""
+    tail: str = ""
+    clean: bool = true
+    roll_mask: u32 = ROLL_MASK
+}
+
+fn Book.payout(mut b: Book, address: str, network: str) -> Payout needs { Native } fails { Malformed } {
+    if b.payouts.get_view(address) is .Some(p) { return p.to_owned() }
+    let script = payment_script(address, network)?
+    let bytes = std.bytes.Bytes.new()
+    compact_size(mut bytes, script.len())
+    bytes.push_bytes(script)
+    let value = Payout { script, encoded: std.enc.hex_str(bytes) }
+    if b.payouts.len() < 8192 { b.payouts.insert(address.clone(), value.clone()) }
+    value
+}
+
+fn Book.update(mut b: Book, move w: Work, fee: Fee) {
+    b.roll_mask = ROLL_MASK & (w.required_bits ^ 0xffffffff)
+    b.clean = b.works.is_empty() || b.works[b.works.len()-1].prev != w.prev
+    // Split at the script length after sequence, output count and value.
+    // An empty script contributes a single zero byte between the fragments.
+    let suffix = coinbase_suffix(w, [], fee)
+    let offset = 4u64 + 1 + 8
+    let before = std.enc.hex_str(suffix.view_of()[0..offset])
+    let after = std.enc.hex_str(suffix.view_of()[offset+1..suffix.len()])
+    b.head = "{\"id\":null,\"method\":\"mining.notify\",\"params\":[\"${w.generation}${w.notify_head}$before"
+    b.tail = "$after${w.notify_tail}${b.clean}]}\n"
+    b.works.push(move w)
+}
+
+// Retain the original transaction list while any job in this lane can
+// produce a solution. Only template changes and network solutions need
+// this lock. Ordinary shares and individual job broadcasts do not.
+fn Book.acquire(mut b: Book, mut a: Archive) -> Option<Work> {
+    if a.items.is_empty() { return .None }
+    let w = a.items[a.items.len()-1].work.clone()
+    if !a.pin(w.payload) { return .None }
+    while !b.works.is_empty() && (b.works.len() >= JOB_LIMIT || w.published_ns-b.works[0].published_ns > JOB_TTL) {
+        let .Ok(old) = try b.works.remove(0) else { break }
+        a.unpin(old.payload)
+    }
+    .Some(w)
+}
+
+fn Book.release_payloads(b: Book, hub: Hub) {
+    hub.archive.with { mut a =>
+        for w in b.works { a.unpin(w.payload) }
+    }
+}
+
+struct Issued {
+    generation: u64
+    revision: u64
+    units: str
+    mask: u32
+    // Zero for V1, where Core's minimum applies. SV2 commits the starting
+    // time in each job or the SetNewPrevHash that activated it.
+    ntime_start: u32 = 0
+    time: u64
+}
+
+struct Session {
+    extra1: u32
+    agent: str = ""
+    tls: bool = false
+    subscribed: bool = false
+    auth_failed: bool = false
+    awaiting_share: Option<u64> = .None
+    login: str = ""
+    address: str = ""
+    worker: str = ""
+    payout: Payout = Payout {}
+    started: u64 = 0
+    session_id: str = ""
+    negotiated: u32 = 0
+    mask: u32 = 0
+    units: str
+    suggested: bool = false
+    revision: u64 = 0
+    interval_ns: u64 = 0
+    submits: u64 = 0
+    issued: Vec<Issued> = []
+    seen: Map<str,u64> = Map.new<str,u64>()
+    seen_floor: u64 = 0
+}
+
+fn Session.miner(s: Session) -> Miner {
+    Miner { address: s.address.clone(), worker: s.worker.clone(), session: s.session_id.clone(),
+        extra1: hex32(s.extra1), agent: s.agent.clone(), started: s.started, tls: s.tls }
+}
+
+fn new_session(cfg: Config, run_id: u64, extra1: u32, tls: bool) -> Session {
+    Session { extra1, session_id: "$run_id-${hex32(extra1)}", tls, units: cfg.initial.clone() }
+}
+
+fn difficulty_message(d: str) -> str {
+    let value = decimal_difficulty(d)
+    "{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[$value]}\n"
+}
+
+fn job_name(generation: u64, revision: u64) -> str {
+    if revision == 0 { "$generation" } else { "$generation-$revision" }
+}
+
+// BIP310 changes take effect before the next job. Keep the negotiated
+// ceiling so a later template can release previously required bits.
+fn Session.mask_update(mut s: Session, available: u32) -> str {
+    let next = s.negotiated & available
+    if next == s.mask { return "" }
+    s.mask = next
+    "{\"id\":null,\"method\":\"mining.set_version_mask\",\"params\":[\"${hex32(next)}\"]}\n"
+}
+
+fn Session.record(mut s: Session, generation: u64, now: u64) {
+    s.record_at(generation,now,0)
+}
+
+fn Session.record_at(mut s: Session, generation: u64, now: u64, ntime_start: u32) {
+    let same = !s.issued.is_empty() && s.issued[s.issued.len()-1].generation == generation
+    s.revision = if same { s.revision + 1 } else { 0 }
+    while !s.issued.is_empty() && (s.issued.len() >= JOB_LIMIT || now - s.issued[0].time > JOB_TTL) {
+        let _ = try s.issued.remove(0)
+    }
+    s.issued.push(Issued { generation: generation, revision: s.revision, units: s.units.clone(), mask: s.mask, time: now, ntime_start })
+}
+
+fn Session.issue(mut s: Session, b: Book, fee: Fee, now: u64, first: bool) -> str {
+    if b.works.is_empty() || s.login == "" || !s.subscribed { return "" }
+    let w = b.works[b.works.len()-1]
+    s.record(w.generation, now)
+    if s.revision == 0 && (!first || b.clean) { return "${b.head}${s.payout.encoded}${b.tail}" }
+    let clean = first || (b.clean && s.revision == 0)
+    let id = job_name(w.generation, s.revision)
+    let second = std.enc.hex_str(coinbase_suffix(w, s.payout.script, fee))
+    let msg = "{\"id\":null,\"method\":\"mining.notify\",\"params\":[\"$id${w.notify_head}$second${w.notify_tail}$clean]}\n"
+    msg
+}
+
+// Adjust by at most 4x per window to avoid oscillation. A quiet worker
+// still receives downward adjustments. Only future jobs change difficulty.
+fn Session.retarget(mut s: Session, cfg: Config, now: u64) -> bool {
+    if (s.suggested && !cfg.adaptive_suggestions) || s.login == "" || s.interval_ns == 0 || now <= s.interval_ns { return false }
+    let elapsed = now - s.interval_ns
+    let target = cfg.share_seconds*SECOND
+    if elapsed < target*4 && (s.submits < 8 || elapsed < SECOND) { return false }
+    // Even at the protocol rate limit the ratio is bounded. Saturating an
+    // anomalous counter also keeps the intermediate product in range.
+    let expected = std.num.min(s.submits,std.u64.MAX/target)*target
+    s.submits = 0
+    s.interval_ns = now
+    let ratio = expected.to_f64() / elapsed.to_f64()
+    if ratio >= 0.5 && ratio <= 2.0 { return false }
+    let adjusted = if ratio >= 4.0 { scale_micro(s.units,4,1) }
+        else if ratio <= 0.25 { scale_micro(s.units,1,4) }
+        else { scale_micro(s.units,expected,elapsed) }
+    let next = at_least(adjusted, cfg.minimum)
+    if next == s.units { return false }
+    s.units = next
+    true
+}
+
+test "variable difficulty handles bursts and quiet miners" {
+    let cfg = Config { initial: "1000000" }
+    let s = new_session(cfg, 1, 1, false)
+    s.login = "miner"
+    s.interval_ns = SECOND
+    s.submits = 8
+    assert s.retarget(cfg, 3*SECOND)
+    assert s.units == "4000000"
+    assert s.retarget(cfg, 123*SECOND)
+    assert s.units == "1000000"
+    s.suggested = true
+    assert !s.retarget(cfg, 400*SECOND)
+    cfg.adaptive_suggestions = true
+    assert s.retarget(cfg, 400*SECOND)
+    assert s.units == "250000"
+}
+
+test "quiet miner reaches the configured floor before its idle deadline" {
+    let cfg = Config { initial: "100000000000", minimum: "1000000", idle_seconds: 3600 }
+    let s = new_session(cfg, 1, 1, false)
+    s.login = "miner"
+    s.interval_ns = SECOND
+    for n in 1..10 { assert s.retarget(cfg,(1+n*120)*SECOND) }
+    assert s.units == cfg.minimum
+    assert !s.retarget(cfg,1201*SECOND)
+}

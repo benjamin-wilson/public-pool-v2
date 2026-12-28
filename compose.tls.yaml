@@ -1,0 +1,15 @@
+services:
+  pool:
+    environment:
+      POOL_STRATUM_TLS_LISTEN: "0.0.0.0:${POOL_TLS_PORT:-3334}"
+      POOL_STRATUM_CERTIFICATE: /etc/public-pool/tls/fullchain.pem
+      POOL_STRATUM_PRIVATE_KEY: /etc/public-pool/tls/privkey.pem
+    ports:
+      - "${POOL_TLS_BIND:-127.0.0.1}:${POOL_TLS_PORT:-3334}:${POOL_TLS_PORT:-3334}"
+    volumes:
+      - type: bind
+        source: "${POOL_TLS_DIRECTORY:?set the TLS key directory}"
+        target: /etc/public-pool/tls
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,0 +1,108 @@
+namespace public_pool
+
+// This listener implements one origin-form, bodyless GET per connection.
+// Only the request target is passed to the router. No header is reflected.
+priv fn valid_host(value: str) -> bool {
+    if value.is_empty() || value.len() > 261 { return false }
+    if value.starts_with("[") {
+        let text = if value.ends_with("]") { "${value}:80" } else { value.clone() }
+        return port_number(text) != 0
+    }
+    let parts = value.split(":")
+    if parts.is_empty() || parts.len() > 2 || !ascii_name(parts[0],253) { return false }
+    if parts.len() == 2 && (bounded_uint(parts[1],65535) ?? 0) == 0 { return false }
+    true
+}
+
+fn request_target(request: str) -> str fails { Malformed } {
+    if request.len() < 4 || request.len() > 8192 || !request.ends_with("\r\n\r\n") {
+        fail Malformed { at: 0 }
+    }
+    let lines = request[0..request.len()-4].clone().split("\r\n")
+    if lines.is_empty() || lines.len() > 65 || lines[0].len() > 525 { fail Malformed { at: 0 } }
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[0] != "GET" || (first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0") {
+        fail Malformed { at: 0 }
+    }
+    let target = first[1]
+    let symbols = std.bytes.ByteSet.of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-._?=&")
+    if !target.starts_with("/") || target.len() > 512 || symbols.find_first_not(target,0).is_some() ||
+            target.contains("//") || target.contains("/..") || target.contains("/.") {
+        fail Malformed { at: 0 }
+    }
+    let names = std.bytes.ByteSet.of(r#"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~"#)
+    let host = false
+    let length = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let .Ok(at) = try line.find(":") else { fail Malformed { at: i } }
+        if at == 0 || names.find_first_not(line[0..at],0).is_some() { fail Malformed { at: i } }
+        for k in (at+1)..line.len() {
+            let c = line.byte(k)
+            if (c < 32 && c != 9) || c == 127 { fail Malformed { at: i } }
+        }
+        let name = std.text.ascii_lower_str(line[0..at].clone())
+        if name == "host" {
+            if host || !valid_host(line[at+1..line.len()].trim()) { fail Malformed { at: i } }
+            host = true
+        } else if name == "content-length" {
+            if length || line[at+1..line.len()].trim() != "0" { fail Malformed { at: i } }
+            length = true
+        } else if name == "transfer-encoding" || name == "upgrade" || name == "expect" {
+            fail Malformed { at: i }
+        }
+    }
+    if first[2] == "HTTP/1.1" && !host { fail Malformed { at: 0 } }
+    target.clone()
+}
+
+struct WebQuery {
+    path: str
+    range: str = "24h"
+    offset: u64 = 0
+    before: str = ""
+}
+
+fn web_query(uri: str) -> WebQuery fails { Malformed } {
+    let fields = uri.split("?")
+    if !uri.starts_with("/") || fields.len() > 2 || uri.ends_with("?") || uri.ends_with("&") { fail Malformed { at: 0 } }
+    let path = fields[0]
+    let q = WebQuery { path: path.clone() }
+    if fields.len() == 1 { return q }
+    let miner = path.starts_with("/api/v1/miners/")
+    let history = miner && path.ends_with("/history")
+    let allow_range = history || path == "/api/v1/hashrate" || (miner && path.ends_with("/hashrate"))
+    let allow_offset = miner && (path.split("/").len() == 5 || path.ends_with("/workers") || history)
+    let has_range = false
+    let has_offset = false
+    for item in fields[1].split("&") {
+        if allow_range && !has_range && item.starts_with("range=") {
+            let r = item[6..item.len()]
+            if r != "1h" && r != "24h" && r != "7d" && r != "30d" && r != "1y" { fail Malformed { at: 0 } }
+            q.range = r.clone()
+            has_range = true
+        } else if allow_offset && !has_offset && item.starts_with("offset=") {
+            q.offset = bounded_uint(item[7..item.len()],1000000)?
+            has_offset = true
+        } else if path == "/api/v1/blocks" && q.before == "" && item.starts_with("before=") {
+            q.before = std.enc.hex_32(parse_hash(item[7..item.len()])?)
+        } else { fail Malformed { at: 0 } }
+    }
+    q
+}
+
+test "one bounded GET with unambiguous headers" {
+    assert request_target("GET /a HTTP/1.0\r\n\r\n")? == "/a"
+    assert request_target("GET / HTTP/1.1\r\nHost: [::1]:8080\r\nContent-Length: 0\r\n\r\n")? == "/"
+    for req in ["GET / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nHost: local\r\nHost: other\r\n\r\n",
+                "GET / HTTP/1.0\r\nContent-Length: 1\r\n\r\n", "GET / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+                "GET / HTTP/1.0\r\n Folded: no\r\n\r\n","GET / HTTP/1.0\r\n\r\nbody",
+                "GET / HTTP/1.0\r\nBad: a\nb\r\n\r\n", "POST / HTTP/1.0\r\n\r\n"] {
+        assert (try request_target(req)).is_err()
+    }
+    for uri in ["/?range=1h","/api/v1/blocks?before=","/api/v1/hashrate?range=7d&range=1h",
+                "/api/v1/miners/test?offset=1&offset=2","/api/v1/miners/test?offset=18446744073709551616",
+                "/api/v1/hashrate??range=1h","/api/v1/pool?extra=1","/api/v1/hashrate?range=12h"] {
+        assert (try web_query(uri)).is_err()
+    }
+}

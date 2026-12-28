@@ -1,0 +1,62 @@
+namespace public_pool
+
+test "Bitaxe v2.2 fixture reproduces the independently serialized 80-byte header" {
+    provide { std.sys.Host, Native } {
+        let data = std.sys.Fs.read("tests/fixtures/bitaxe.json")?
+        let stream = std.json.Cursor.new(data)
+        let fixture = document(mut stream)?
+        let t = read_template(fixture.field("template")?, 1, "testnet4", 1)?
+        // Use the original server's exact scriptSig prefix for this
+        // historical vector. Live jobs now also bind the run and generation.
+        t.work.coinbase1 = std.enc.hex_decode_vec("02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff1b03c943255075626c69632d506f6f6c")?
+        let address = payment_script("tb1qumezefzdeqqwn5zfvgdrhxjzc5ylr39uhuxcz4", "testnet4")?
+        let suffix = coinbase_suffix(t.work, address, Fee {})
+        let proof = Proof {
+            extra1: 0x57a6f098, extra2: [0xc7,8,0,0,0,0,0,0],
+            time: 0x64b3f3ec, nonce: 0xed460d91, version: 0x20002000
+        }
+        let hdr = header(t.work, suffix, proof)
+        assert std.enc.hex_str(hdr) == "00200020f2921517920e7423e6f623d22725ff8b4facf79a1e4546220200000000000000713bad096ade1b301eaf00ad6881892e12fcfb746b4074951d52e074e751c34fecf3b364f8952419910d46ed"
+        assert !meets(hash256(hdr), t.work.target)
+        assert serialize_block(t, hdr, build_coinbase(t.work, suffix, proof, true)).ends_with(t.transactions)
+    }
+}
+
+test "identical transaction payloads survive job eviction and a following unrelated template" {
+    provide { std.sys.Host, Native } {
+        let data = std.sys.Fs.read("tests/fixtures/bitaxe.json")?
+        let stream = std.json.Cursor.new(data)
+        let fixture = document(mut stream)?
+        let t = read_template(fixture.field("template")?, 1, "testnet4", 2)?
+        let a = Archive {}
+        for g in 1..43 {
+            let entry = t.clone()
+            entry.work.generation = g
+            entry.work.published_ns = g*SECOND
+            a.append(move entry)
+        }
+        assert t.count > 1 && a.items.len() == JOB_LIMIT
+        assert a.payloads.len() == 1
+        for i in 0..JOB_LIMIT {
+            assert a.items[i].work.payload == 1 && a.items[i].transactions.is_empty()
+        }
+        let other = t.clone()
+        other.work.generation = 43
+        other.work.published_ns = 43*SECOND
+        other.transactions.push("abcd")
+        a.append(move other)
+        assert a.items[0].work.generation == 12 && a.payloads.len() == 2
+        assert a.serialize(1,[1],[2]) == serialize_block(t,[1],[2])
+        assert a.serialize(43,[1],[2]) == "${serialize_block(t,[1],[2])}abcd"
+        assert a.pin(1)
+        let latest = t.clone()
+        latest.work.generation = 44
+        latest.work.published_ns = 44*SECOND+JOB_TTL
+        latest.transactions.push("1234")
+        a.append(move latest)
+        assert a.items.len() == 1 && a.payloads.len() == 2
+        assert a.serialize(1,[1],[2]) == serialize_block(t,[1],[2])
+        a.unpin(1)
+        assert a.payloads.len() == 1 && a.serialize(1,[1],[2]).is_empty()
+    }
+}

@@ -1,0 +1,73 @@
+namespace public_pool
+
+fn hex32(n: u32) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_be(n)
+    std.enc.hex_str(buf)
+}
+
+fn parse_word(s: str) -> u32 fails { Malformed } {
+    if s.len() != 8 { fail Malformed { at: s.len() } }
+    let value = 0u32
+    for i in 0..8 {
+        let .Some(v) = std.enc.hex_nibble(s.byte(i)) else { fail Malformed { at: i } }
+        value = (value << 4) | v.to_u32()
+    }
+    value
+}
+
+fn reversed(h: [u8; 32]) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = h[31 - i] }
+    out
+}
+
+fn parse_hash(s: str) -> [u8; 32] fails { Malformed } {
+    if s.len() != 64 { fail Malformed { at: s.len() } }
+    let result = [0u8; 32]
+    if std.enc.hex_decode(s, mut result)? != 32 { fail Malformed { at: 0 } }
+    result
+}
+
+// Bitcoin Core exposes hashes in display order. The Stratum prevhash reverses
+// 32-bit words, while the serialized header reverses all 32 bytes.
+fn stratum_prev(internal: [u8; 32]) -> str {
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = internal[i ^ 3] }
+    std.enc.hex_32(out)
+}
+
+fn compact_size(mut b: std.bytes.Bytes, n: u64) {
+    if n < 253 { b.push_byte(n.to_u8()) }
+    else if n <= 65535 { b.push_byte(253); b.push_u16_le(n.to_u16()) }
+    else if n <= 4294967295 { b.push_byte(254); b.push_u32_le(n.to_u32()) }
+    else { b.push_byte(255); b.push_u64_le(n) }
+}
+
+fn script_height(height: u64) -> Vec<u8> {
+    if height == 0 { return [0] }
+    if height <= 16 { return [80 + height.to_u8()] }
+    let script: Vec<u8> = [0]
+    let n = height
+    while n > 0 { script.push(n.to_u8()); n = n >> 8 }
+    if script[script.len() - 1] >= 128 { script.push(0) }
+    script[0] = (script.len() - 1).to_u8()
+    script
+}
+
+test "word endianness, script numbers and CompactSize boundaries" {
+    assert parse_word("AbCd0001")? == 0xabcd0001
+    assert hex32(0x1234) == "00001234"
+    assert stratum_prev(reversed(parse_hash("00000000000000022246451e9af7ac4f8bff2527d223f6e623740e92171592f2")?)) ==
+        "171592f223740e92d223f6e68bff25279af7ac4f2246451e0000000200000000"
+    assert std.enc.hex_str(script_height(1)) == "51"
+    assert std.enc.hex_str(script_height(16)) == "60"
+    assert std.enc.hex_str(script_height(17)) == "0111"
+    assert std.enc.hex_str(script_height(128)) == "028000"
+    assert std.enc.hex_str(script_height(8388608)) == "0400008000"
+    let buf = std.bytes.Bytes.new()
+    compact_size(mut buf, 252)
+    compact_size(mut buf, 253)
+    compact_size(mut buf, 65536)
+    assert std.enc.hex_str(buf) == "fcfdfd00fe00000100"
+}

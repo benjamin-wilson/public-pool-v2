@@ -1,0 +1,53 @@
+namespace public_pool
+
+// Only a public identifier and an opaque read-only handle cross the
+// boundary. All workers finish before the owning CLI releases the handle.
+struct Authority {
+    handle: u64 = 0
+    identity: str = ""
+}
+
+fn sv2_authority(path: str, create: bool) -> Authority needs { Native } fails { Invalid } {
+    if path.is_empty() || !plain_text(path,4096) || std.os.windows() {
+        fail Invalid { message: "Use a private SV2 authority file on macOS or Linux" }
+    }
+    let key = [0u8;64]
+    let handle = Native.sv2_authority(path, if create { 1 } else { 0 }, mut key)
+    if handle == 0 {
+        fail Invalid { message: if create {
+            "Could not create SV2 authority. Use a new file and install libpool_sv2 beside public-pool"
+        } else {
+            "Could not load SV2 authority. Check the private key file, permissions and libpool_sv2 beside public-pool"
+        } }
+    }
+    errdefer Native.sv2_release(handle)
+    let end = std.bytes.find_byte(key,0,64,0)
+    let identity = std.text.from_utf8_slice(key[0..end]) ?? ""
+    if !ascii_name(identity,63) { fail Invalid { message: "Invalid SV2 public key" } }
+    Authority { handle, identity }
+}
+
+test "SV2 requires a separate listener and key and can be disabled" {
+    provide { std.sys.Env.Empty, Native } {
+        let source = "[bitcoin]\ncookie_file=\".cookie\"\n[stratum]\n"
+        let listen = "sv2_listen=\"127.0.0.1:34254\"\n"
+        let key = "sv2_authority_key=\"test.key\"\n"
+        assert config(source,"",1)?.sv2_listen == ""
+        assert (try config("$source$listen","",1)).is_err()
+        assert (try config("$source$key","",1)).is_err()
+        let no_tcp = "listen=\"\"\n"
+        assert (try config("$source$no_tcp","",1)).is_err()
+        assert (try config("$source$listen${key}sv2_max_channels=0","",1)).is_err()
+        let conflict = listen.replace("34254","3333")
+        assert (try config("$source$key$conflict","",1)).is_err()
+        assert (try config("${source}[web]\nsv2_endpoint=\"pool.test:1234\"","",1)).is_err()
+        if !std.os.windows() {
+            let enabled = "$source$listen${key}sv2_max_channels=321\n[web]\nsv2_endpoint=\"private.pool:2345\""
+            let c = config(enabled,"",1)?
+            assert c.sv2_limit == 321 && c.sv2_endpoint == "private.pool:2345"
+            let only = config("$source$no_tcp$key$listen","",1)?
+            assert only.listen == "" && only.sv2_listen == "127.0.0.1:34254"
+            assert (try config(enabled.replace("private.pool","bad/host"),"",1)).is_err()
+        }
+    }
+}

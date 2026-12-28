@@ -1,0 +1,153 @@
+namespace public_pool
+
+// Targets and SHA-256d digests use Bitcoin's internal little-endian order.
+// Floating point is used for display only, never for accepting work.
+fn meets(hash: [u8; 32], target: [u8; 32]) -> bool {
+    for i in 0..32 {
+        let j = 31 - i
+        if hash[j] != target[j] { return hash[j] < target[j] }
+    }
+    true
+}
+
+fn compact_target(bits: u32) -> [u8; 32] fails { Malformed } {
+    let n = (bits >> 24).to_u64()
+    let word = bits & 0x007fffff
+    if bits & 0x00800000 != 0 || n > 34 { fail Malformed { at: 0 } }
+    if n <= 3 { word = word >> ((3-n)*8).to_u32() }
+    if word == 0 { fail Malformed { at: 0 } }
+    let start = if n > 3 { n-3 } else { 0 }
+    let out = [0u8; 32]
+    for i in 0..3 {
+        if start+i < 32 { out[start+i] = word.to_u8() }
+        else if word != 0 { fail Malformed { at: 0 } }
+        word = word >> 8
+    }
+    out
+}
+
+const DIFF_SCALE: u64 = 1000000
+const FAST_UNITS: u64 = 50000000000000000
+
+// The fast path uses a single-machine-word divisor. Larger requests use
+// Blood's integer division with the same numerator and no floating point.
+fn assigned_target(micro: str) -> [u8;32] fails { Malformed } {
+    if !valid_micro(micro) { fail Malformed { at: 0 } }
+    if (try bounded_uint(micro,FAST_UNITS)) is .Ok(n) { return small_target(n) }
+    let numerator = std.bigint.BigInt.parse(MAX_MICRO)?
+    let divisor = std.bigint.BigInt.parse(micro)?
+    let .Ok(q) = try numerator.div(divisor) else { fail Malformed { at: 0 } }
+    let hex = q.to_str_radix(16)
+    if hex.len() > 64 || q.is_zero() { fail Malformed { at: 0 } }
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    reversed(parse_hash("${zeros[hex.len()..64]}$hex")?)
+}
+
+// Long division of 0xffff * 2^208 * 10^6 by the assigned microdifficulty.
+// FAST_UNITS leaves room for the next byte of the dividend in each step.
+fn small_target(units: u64) -> [u8; 32] requires units > 0 && units <= FAST_UNITS {
+    let target = [0u8; 32]
+    let rem = 65535u64 * DIFF_SCALE
+    for i in 0..5 {
+        target[26+i] = rem.to_u8()
+        rem = rem >> 8
+    }
+    rem = 0
+    for i in 0..32 {
+        rem = rem * 256 + target[31-i].to_u64()
+        target[31-i] = (rem / units).to_u8()
+        rem = rem % units
+    }
+    target
+}
+
+fn difficulty(hash: [u8; 32]) -> f64 {
+    let value = 0.0f64
+    for i in 0..32 { value = value * 256.0 + hash[31-i].to_f64() }
+    if value == 0.0 { 1.0e90 } else { 2.695953529101131e67 / value }
+}
+
+// Exact floor in millionths for the network view and offline verification.
+// In particular, adjacent hashes may have identical floating point estimates.
+// This division is never on the submission or fanout path.
+fn measured_micro(hash: [u8;32]) -> str fails { Malformed } {
+    let divisor = std.bigint.BigInt.parse_radix(std.enc.hex_32(reversed(hash)),16)?
+    if divisor.is_zero() { return "infinite" }
+    let numerator = std.bigint.BigInt.parse(MAX_MICRO)?
+    let .Ok(value) = try numerator.div(divisor) else { fail Malformed { at: 0 } }
+    value.to_str()
+}
+
+test "difficulty crosses fast division, signed and unsigned storage and 50 exa without rounding" {
+    for (units,expected) in [
+        ("50000000000000001","000000000000000015fd69e3f9831bdb98bb00e913a9e4558182ffc50097a624"),
+        ("9223372036854775807","0000000000000000001e84617b800000003d08c2f7000000007a1185ee000000"),
+        ("9223372036854775808","0000000000000000001e84617b80000000000000000000000000000000000000"),
+        ("18446744073709551615","0000000000000000000f4230bdc00000000f4230bdc00000000f4230bdc00000"),
+        ("18446744073709551616","0000000000000000000f4230bdc0000000000000000000000000000000000000"),
+        ("18446744073709551617","0000000000000000000f4230bdbffffffff0bdcf42400000000f4230bdbfffff"),
+        ("50000000000000000000000000","0000000000000000000000005e7225bfc4d6446cb7051913f5d02763914d47f3"),
+        ("50000000000000000000000001","0000000000000000000000005e7225bfc4d6446cb70516cb5e543b9d6abbbce4")
+    ] {
+        let target = assigned_target(units)?
+        assert reversed(target) == parse_hash(expected)?
+        assert measured_micro(target)? == units
+        let above = target
+        for i in 0..32 {
+            if above[i] != 255 { above[i] += 1; break }
+            above[i] = 0
+        }
+        assert !meets(above,target) && less_micro(measured_micro(above)?,units)
+    }
+}
+
+test "network and share comparisons preserve all 256 bits at numeric boundaries" {
+    // Independent vectors from floor((65535 << 208) * 1000000 / units).
+    assert reversed(small_target(1)) == parse_hash("000f4230bdc00000000000000000000000000000000000000000000000000000")?
+    assert reversed(small_target(FAST_UNITS-1)) == parse_hash("000000000000000015fd69e3f9831c1afa691b9c573ba785f0c768a3c7aa2698")?
+    assert reversed(small_target(FAST_UNITS)) == parse_hash("000000000000000015fd69e3f9831bfb49920e42b5729841e376c8b960c2093a")?
+    let tiny = compact_target(0x01010000)?
+    assert assigned_target(MAX_MICRO)? == tiny
+    assert assigned_target(difficulty_units("5e19"))? == reversed(parse_hash("0000000000000000000000005e7225bfc4d6446cb7051913f5d02763914d47f3")?)
+    assert assigned_target(difficulty_units("1e26"))? == reversed(parse_hash("0000000000000000000000000000031845004dc0cc9e07dd6ed71ee0b1f9caec")?)
+    assert assigned_target(difficulty_units("1e64"))? == reversed(parse_hash("0000000000000000000000000000000000000000000000000000000000000a87")?)
+    let zero = [0u8;32]
+    let two = zero
+    two[0] = 2
+    assert meets(zero,tiny) && meets(tiny,tiny) && !meets(two,tiny)
+    assert measured_micro(tiny)? == MAX_MICRO
+    assert measured_micro(zero)? == "infinite"
+    assert measured_micro([0xffu8;32])? == "0"
+    assert difficulty(tiny) > 2.69e67 && difficulty(tiny) < 2.70e67
+    assert difficulty(zero).is_finite() && difficulty(zero) > difficulty(tiny)
+    let full = [0xffu8;32]
+    assert meets(full,full) && !meets(full,tiny) && difficulty(full) > 0.0
+    for i in 0..32 {
+        let boundary = zero
+        boundary[i] = 1
+        let below = zero
+        for j in 0..i { below[j] = 255 }
+        let above = boundary
+        above[0] += 1
+        assert meets(below,boundary) && meets(boundary,boundary) && !meets(above,boundary)
+    }
+}
+
+test "exact Bitcoin difficulty one, sign, small exponent and overflow" {
+    let one = compact_target(0x1d00ffff)?
+    assert one == small_target(DIFF_SCALE)
+    assert meets(one, one)
+    let high = one
+    high[0] = 1
+    assert !meets(high, one)
+    assert meets(one, small_target(100000))
+    assert !meets(one, small_target(1000001))
+    assert compact_target(0x01010000)?[0] == 1
+    assert (try compact_target(0x1d80ffff)).is_err()
+    assert (try compact_target(0x23000001)).is_err()
+    assert (try compact_target(0x010000ff)).is_err()
+    assert (try compact_target(0x22000100)).is_err()
+    let reg = compact_target(0x207fffff)?
+    assert reg[31] == 127 && reg[30] == 255
+    assert difficulty(one) == 1.0
+}

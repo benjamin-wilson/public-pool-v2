@@ -1,0 +1,146 @@
+namespace public_pool
+
+test "recorded V1 conversation, revision binding and negotiated mask" {
+    provide { std.sys.Host, Native } {
+        let data = std.sys.Fs.read("tests/fixtures/bitaxe.json")?
+        let stream = std.json.Cursor.new(data)
+        let r = document(mut stream)?
+        let t = read_template(r.field("template")?, 1, "testnet4", 123)?
+        let book = Book {}
+        book.update(move t.work, Fee {})
+        let cfg = Config { network: "testnet4" }
+        let hub = create_hub(1, 123)
+        defer close_hub(move hub)
+        hub.online.store(true, .Release)
+        let s = new_session(cfg, 123, 0x57a6f098, false)
+        let stats = WorkerReport {}
+        let wall = 1689514988000000u64
+        let replies = Vec.new<str>()
+        for k in ["MINING_SUBSCRIBE","MINING_CONFIGURE","MINING_AUTHORIZE","MINING_SUGGEST_DIFFICULTY","MINING_SUBMIT"] {
+            replies.push(s.message(r.field(k)?.as_str()?, cfg, hub, mut book, mut stats, 1000, wall)?)
+        }
+        assert replies[0].contains("57a6f098")
+        assert replies[1].contains("1fffe000")
+        assert replies[2].contains("mining.notify")
+        assert replies[2].contains("175335649d5e8746982969ec88f52e85ac9917106fba5468e699c8879ab974a1")
+        assert replies[3].contains("512")
+        assert replies[3].contains("\"1-1\"")
+        assert s.issued.len() == 2 && s.issued[0].units == cfg.initial && s.issued[1].units == "512000000"
+        // The legacy unit test forced difficulty zero for this recording.
+        // The recorded nonce does not satisfy either positive target.
+        assert replies[4].contains("Low difficulty")
+        let invalid = r.field("MINING_SUBMIT")?.as_str()?.replace("00002000", "80000000")
+        assert s.message(invalid, cfg, hub, mut book, mut stats, 1000, wall)?.contains("Invalid share")
+        let old = r.field("MINING_SUBMIT")?.as_str()?
+        assert s.message(old, cfg, hub, mut book, mut stats, JOB_TTL+1001, wall)?.contains("expired job")
+        let unknown = old.replace("\"1\"", "\"999\"")
+        assert s.message(unknown, cfg, hub, mut book, mut stats, 1100, wall)?.contains("Unknown job")
+        assert stats.rejected == 4 && stats.stale == 2
+        assert stats.rejections.unknown_job == 1 && stats.rejections.expired_job == 1
+        assert stats.rejections.stale_tip == 0 && stats.rejections.low_difficulty == 1
+        assert stats.rejections.invalid == 1 && stats.sessions.authorized == 1
+        assert stats.invalid_shares.version == 1 && stats.first_shares.waiting == 1
+    }
+}
+
+test "template-required bits stay set through mask changes and late submissions" {
+    provide { std.sys.Host, Native } {
+        let data = std.sys.Fs.read("tests/fixtures/bitaxe.json")?
+        let stream = std.json.Cursor.new(data)
+        let fixture = document(mut stream)?
+        let t = read_template(fixture.field("template")?, 1, "testnet4", 9)?
+        let b = Book {}
+        b.update(t.work.clone(), Fee {})
+        let cfg = Config { network: "testnet4" }
+        let hub = create_hub(1, 9)
+        defer close_hub(move hub)
+        hub.online.store(true, .Release)
+        let s = new_session(cfg, 9, 0x57a6f098, false)
+        let stats = WorkerReport {}
+        let wall = 1689514988000000u64
+        for k in ["MINING_SUBSCRIBE","MINING_CONFIGURE","MINING_AUTHORIZE"] {
+            let _ = s.message(fixture.field(k)?.as_str()?, cfg, hub, mut b, mut stats, 1000, wall)?
+        }
+        let next = t.work.clone()
+        next.required_bits = 0x2000
+        next.generation = 2
+        next.version = next.version | 0x2000
+        b.update(move next, Fee {})
+        let change = s.mask_update(b.roll_mask)
+        assert change.contains("mining.set_version_mask") && change.contains("1fffc000")
+        let _ = s.issue(b, cfg.fee, 1001, false)
+        assert s.issued[0].mask == 0x1fffe000 && s.issued[1].mask == 0x1fffc000
+        let old = fixture.field("MINING_SUBMIT")?.as_str()?
+        assert s.message(old, cfg, hub, mut b, mut stats, 1002, wall)?.contains("Low difficulty")
+        assert s.mask_update(b.roll_mask) == ""
+        assert s.mask_update(ROLL_MASK).contains("1fffe000")
+    }
+}
+
+test "slow readers retain frame order across replaceable jobs and control changes" {
+    provide { Native } {
+        let io = Socket { raw: -1, token: 1, waiting: true, sent: 3 }
+        io.output.push_str("frame-0\n")
+        assert io.notify("old-notify\n")
+        assert io.notify("clean-1\n")
+        assert io.queue("difficulty\n")
+        assert io.notify("new-notify\n")
+        assert io.queue("response\n")
+        assert io.pending_job.is_empty() && io.sent == 3
+        assert std.text.from_utf8_slice(io.output)? == "frame-0\nclean-1\ndifficulty\nnew-notify\nresponse\n"
+        assert !io.queue(Vec.filled<u8>(MAX_QUEUE, 42))
+    }
+}
+
+test "a network solution survives corrupt share metadata and template eviction" {
+    provide { std.sys.Host, Native } {
+        let data = std.sys.Fs.read("tests/fixtures/bitaxe.json")?
+        let stream = std.json.Cursor.new(data)
+        let fixture = document(mut stream)?
+        let cfg = Config { network: "testnet4" }
+        let hub = create_hub(1, 123)
+        defer close_hub(move hub)
+        hub.online.store(true,.Release)
+        let original = read_template(fixture.field("template")?,1,"testnet4",123)?
+        // This in-memory test harness accepts the recorded header at any hash.
+        original.work.target = [0xffu8;32]
+        let book = Book {}
+        let work = hub.archive.with { mut a =>
+            a.append(original.clone())
+            book.acquire(mut a)
+        }
+        let .Some(w) = move work else { assert false; return }
+        book.update(move w,cfg.fee)
+        let s = new_session(cfg,123,0x57a6f098,false)
+        let stats = WorkerReport {}
+        let wall = 1689514988000000u64
+        for k in ["MINING_SUBSCRIBE","MINING_CONFIGURE","MINING_AUTHORIZE"] {
+            let _ = s.message(fixture.field(k)?.as_str()?,cfg,hub,mut book,mut stats,1000,wall)?
+        }
+        // A broken metadata record must never prevent a submitblock attempt.
+        s.issued[0].units = "corrupt"
+        let submit = fixture.field("MINING_SUBMIT")?.as_str()?
+        assert s.message(submit,cfg,hub,mut book,mut stats,1001,wall)?.contains("\"result\":true")
+        assert hub.candidates.len() == 1 && hub.persist.len() == 0
+        assert hub.missed_shares.load(.Relaxed) == 1 && s.submits == 0
+        assert s.message(submit,cfg,hub,mut book,mut stats,1002,wall)?.contains("Duplicate")
+        assert hub.candidates.len() == 1
+        book.release_payloads(hub)
+        hub.archive.with { mut a =>
+            let next = original.clone()
+            next.work.generation = 2
+            next.work.published_ns = JOB_TTL+1
+            next.transactions = "0123456789abcdef"
+            a.append(move next)
+        }
+        let .Ok(c) = hub.candidates.try_recv() else { assert false; return }
+        assert c.block_header.len() == 80 && c.hash == std.enc.hex_32(reversed(hash256(c.block_header)))
+        let body = hub.archive.with { mut a =>
+            let serialized = a.serialize(c.payload,c.block_header,c.coinbase)
+            a.unpin(c.payload)
+            serialized
+        }
+        assert body == serialize_block(original,c.block_header,c.coinbase)
+        assert hub.archive.with { mut a => a.payloads.len() } == 1
+    }
+}

@@ -1,0 +1,125 @@
+namespace public_pool
+
+@derive(Show)
+struct RpcFailure { code: i64 }
+
+// The cookie can change on a Core restart. Each lane owns a separate CURL
+// handle so neither long polling nor a slow refresh can queue a submission.
+fn rpc(cfg: Config, handle: u64, method: str, params: str, ms: u64) -> Vec<u8> needs {
+    std.sys.Fs, Native
+} fails { RpcFailure } {
+    let auth = if cfg.auth != "" { cfg.auth.clone() }
+        else { try { std.sys.Fs.read_regular_bounded(cfg.cookie,8192)?.to_str()?.trim() } catch { _ => "" } }
+    let split = auth.find(":") ?? 0
+    if !plain_text(auth,8192) || split == 0 || split + 1 == auth.len() {
+        fail RpcFailure { code: -401 }
+    }
+    let body = "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
+    let n = Native.http_call(handle, auth, body, ms, if method == "submitblock" { 1 } else { 0 })
+    if n <= 0 { fail RpcFailure { code: n } }
+    let data = Vec.filled<u8>(n.to_u64(), 0)
+    if Native.http_copy(handle, mut data) != 1 { fail RpcFailure { code: -1 } }
+    data
+}
+
+fn chain_name(cfg: Config) -> str {
+    if cfg.network == "mainnet" { "main" } else { cfg.network.clone() }
+}
+
+// This client sends JSON-RPC 1.0 requests with a fixed numeric ID. Check the
+// envelope before using any result, especially a null submitblock result.
+fn rpc_result(doc: std.json.Cursor) -> std.json.Cursor from { doc } fails { std.json.Bad, Malformed } {
+    let reader = doc
+    let result = false
+    let id = false
+    let success = false
+    while true {
+        let .Some(entry) = reader.next_field()? else { break }
+        let key = entry.key_str()?
+        if key == "id" && !id && entry.value.as_u64()? == 1 { id = true }
+        else if key == "error" && !success && entry.value.kind()? == .Null { success = true }
+        else if key == "result" && !result { result = true }
+        else { fail Malformed { at: 0 } }
+    }
+    if !id || !success || !result { fail Malformed { at: 0 } }
+    doc.field("result")?
+}
+
+fn check_reply_keys(reply: std.json.Cursor) fails { std.json.Bad, Malformed } {
+    let reader = reply
+    let keys = Map.new<str,bool>()
+    while true {
+        let .Some(field) = reader.next_field()? else { break }
+        let key = field.key_str()?
+        if keys.len() >= 128 || !ascii_name(key,128) || keys.contains(key) { fail Malformed { at: 0 } }
+        keys.insert(key,true)
+    }
+}
+
+fn tip(cfg: Config, handle: u64) -> str needs { std.sys.Fs, Native }
+    fails { RpcFailure, std.json.Bad, Malformed } {
+    let data = rpc(cfg, handle, "getblockchaininfo", "[]", 5000)?
+    let stream = std.json.Cursor.new(data)
+    let doc = document(mut stream)?
+    let obj = rpc_result(doc)?
+    check_reply_keys(obj)?
+    if obj.field("chain")?.as_str()? != chain_name(cfg) { fail RpcFailure { code: -1001 } }
+    if obj.field("initialblockdownload")?.as_bool()? { fail RpcFailure { code: -1002 } }
+    std.enc.hex_32(parse_hash(obj.field("bestblockhash")?.as_str()?)?)
+}
+
+fn rpc_template(cfg: Config, handle: u64, token: str) -> Vec<u8> needs { std.sys.Fs, Native } fails { RpcFailure } {
+    let lp = if token == "" { "" } else { ",\"longpollid\":${std.json.encode(token)}" }
+    let rules = if cfg.network == "signet" { "\"segwit\",\"signet\"" } else { "\"segwit\"" }
+    // A quiet Core node keeps a long poll open until the block or mempool
+    // changes. Abandoning it on a timer strands an RPC worker in Core.
+    // Keep one request outstanding. Connect timeout and shutdown
+    // cancellation remain active, with a separate health and refresh lane.
+    rpc(cfg, handle, "getblocktemplate", "[{\"rules\":[$rules]$lp}]", if token == "" { 10000 } else { 0 })?
+}
+
+fn parse_reply(data: [u8], network: str, run_id: u64, generation: u64) -> Template needs { Native } fails { std.json.Bad, Malformed } {
+    let stream = std.json.Cursor.new(data)
+    let doc = document(mut stream)?
+    read_template(rpc_result(doc)?, generation, network, run_id)?
+}
+
+fn submission_status(data: [u8]) -> str fails { std.json.Bad, Malformed } {
+    let stream = std.json.Cursor.new(data)
+    let doc = document(mut stream)?
+    let result = rpc_result(doc)?
+    if result.kind()? == .Null { return "accepted" }
+    let code = result.as_str()?
+    if !ascii_name(code,96) || code == "accepted" || code == "orphaned" || code == "submitting" ||
+       code == "missing-template" { return "unknown" }
+    code
+}
+
+fn confirmations(cfg: Config, handle: u64, hash: str) -> Option<i64> needs { Native, std.sys.Fs } {
+    try {
+        let data = rpc(cfg, handle, "getblockheader", "[\"$hash\",true]", 3000)?
+        let stream = std.json.Cursor.new(data)
+        let doc = document(mut stream)?
+        let obj = rpc_result(doc)?
+        check_reply_keys(obj)?
+        if obj.field("hash")?.as_str()? != hash { return .None }
+        let depth = obj.field("confirmations")?.as_i64()?
+        if depth < -1 || depth > 2147483647 { return .None }
+        Option.Some(depth)
+    } catch { _ => Option.None }
+}
+
+test "only a successful matching Core reply can report acceptance" {
+    assert submission_status(r#"{"id":1,"error":null,"result":null}"#)? == "accepted"
+    assert submission_status(r#"{"error":null,"result":"bad-txnmrklroot","id":1}"#)? == "bad-txnmrklroot"
+    for reply in [
+        r#"{"result":null,"error":null}"#, r#"{"id":1,"result":null}"#,
+        r#"{"id":2,"result":null,"error":null}"#, r#"{"id":1,"error":{},"result":null}"#,
+        r#"{"id":1,"result":null,"\u0072esult":"duplicate","error":null}"#,
+        r#"{"id":1,"result":"accepted","error":null}"#,
+        r#"{"id":1,"result":"bad\nblock","error":null}"#,
+        r#"{"id":1,"result":null,"error":null}{}"#
+    ] {
+        assert (submission_status(reply) ?? "unknown") == "unknown"
+    }
+}

@@ -1,0 +1,171 @@
+namespace public_pool
+
+// Six one-minute slots avoid a sample allocation for every accepted share.
+// Retain the current partial minute and five trailing complete minutes.
+struct Totals {
+    clock: u64 = 0
+    bins: [f64; 6] = [0.0f64; 6]
+    accepted: u64 = 0
+    rejected: u64 = 0
+    stale: u64 = 0
+    best: f64 = 0.0
+    last_share: u64 = 0
+}
+
+fn Totals.credit(mut t: Totals, share: Share, difficulty: f64) {
+    let sec = share.at_us / 1000000
+    let minute = sec / 60
+    if minute > t.clock {
+        let advance = std.num.min(6, minute - t.clock)
+        for i in 0..advance { t.bins[(minute-i)%6] = 0.0 }
+        t.clock = minute
+    }
+    if minute+6 > t.clock { t.bins[minute%6] += difficulty }
+    t.accepted += 1
+    if share.actual > t.best { t.best = share.actual }
+    t.last_share = std.num.max(t.last_share, sec)
+}
+
+// Pool only. One entry for the accumulating second and sixty for the
+// completed interval. A delayed event must not overwrite a newer slot.
+struct RecentWork {
+    seconds: [u64; 61] = [0u64; 61]
+    difficulty: [f64; 61] = [0.0f64; 61]
+}
+
+fn RecentWork.add(mut w: RecentWork, second: u64, difficulty: f64) {
+    let slot = second % 61
+    if w.seconds[slot] > second { return }
+    if w.seconds[slot] != second {
+        w.seconds[slot] = second
+        w.difficulty[slot] = 0.0
+    }
+    w.difficulty[slot] += difficulty
+}
+
+fn RecentWork.rate(w: RecentWork, now: u64) -> f64 {
+    let total = 0.0f64
+    for i in 0..61 {
+        let second = w.seconds[i]
+        if second < now && now-second <= 60 { total += w.difficulty[i] }
+    }
+    total * 4294967296.0 / 60.0
+}
+
+fn Totals.rate(t: Totals, now: u64) -> f64 {
+    let minute = now/60
+    let difficulty_sum = 0.0f64
+    for i in 0..6 {
+        if minute >= i && minute-i <= t.clock && minute-i+6 > t.clock {
+            difficulty_sum += t.bins[(minute-i)%6]
+        }
+    }
+    difficulty_sum * 4294967296.0 / (300 + now%60).to_f64()
+}
+
+struct Active {
+    miner: Miner
+    address_index: u64
+    assigned: str = "0"
+    totals: Totals = Totals {}
+}
+
+struct Live {
+    pool: Totals = Totals {}
+    recent: RecentWork = RecentWork {}
+    sessions: Map<str,Active> = Map.new<str,Active>()
+    addresses: Map<str,Vec<str>> = Map.new<str,Vec<str>>()
+}
+
+fn Live.apply(mut live: Live, event: Event) {
+    match event {
+        .Connect(m) => {
+            let pos = 0u64
+            if live.addresses.index_of_opt(m.address) is .Some(i) {
+                live.addresses.with_value_mut(i) { mut ids => pos = ids.len(); ids.push(m.session.clone()) }
+            } else { live.addresses.insert(m.address.clone(), [m.session.clone()]) }
+            live.sessions.insert(m.session.clone(), Active { miner: m.clone(), address_index: pos })
+        },
+        .Disconnect(sid) => {
+            if live.sessions.remove(sid) is .Some(active) {
+                let address = active.miner.address
+                if live.addresses.index_of_opt(address) is .Some(i) {
+                    // Constant-time disconnect even when a whole farm
+                    // shares one address and reconnects simultaneously.
+                    let pos = active.address_index
+                    let empty = false
+                    let swapped = ""
+                    live.addresses.with_value_mut(i) { mut ids =>
+                        let _ = try ids.swap_remove(pos)
+                        empty = ids.is_empty()
+                        if pos < ids.len() { swapped = ids[pos].clone() }
+                    }
+                    if empty { let _ = live.addresses.remove(address) }
+                    else if live.sessions.index_of_opt(swapped) is .Some(j) {
+                        live.sessions.with_value_mut(j) { mut other => other.address_index = pos }
+                    }
+                }
+            }
+        },
+        .Accepted(share) => {
+            let difficulty = (std.num.parse_f64(share.credited.text) ?? 0.0)/DIFF_SCALE.to_f64()
+            live.pool.credit(share, difficulty)
+            live.recent.add(share.at_us/1000000, difficulty)
+            if live.sessions.index_of_opt(share.miner.session) is .Some(i) {
+                live.sessions.with_value_mut(i) { mut a => a.totals.credit(share, difficulty) }
+            }
+        },
+        .Rejected { session, stale } => {
+            live.pool.rejected += 1
+            if stale { live.pool.stale += 1 }
+            if live.sessions.index_of_opt(session) is .Some(i) {
+                live.sessions.with_value_mut(i) { mut a =>
+                    a.totals.rejected += 1
+                    if stale { a.totals.stale += 1 }
+                }
+            }
+        },
+        .Difficulty { session, units } => {
+            if live.sessions.index_of_opt(session) is .Some(i) {
+                live.sessions.with_value_mut(i) { mut a => a.assigned = units.clone() }
+            }
+        },
+        .TemplateData(_) => {}
+    }
+}
+
+fn statistics(hub: Hub, workers: u64) needs { Native } {
+    while true {
+        let finished = Native.stopping() != 0 && hub.workers_done.load(.Acquire) == workers
+        let item = if finished { hub.events.try_recv().ok() } else { hub.events.recv_timeout(50000000).ok() }
+        let .Some(e) = move item else {
+            if finished { break }
+            continue
+        }
+        hub.live.with { mut live => live.apply(e) }
+    }
+    hub.stats_done.store(true, .Release)
+}
+
+test "rolling rate expires without another share" {
+    let totals = Totals { clock: 10, bins: [0.0, 0.0, 0.0, 0.0, 1.0, 0.0] }
+    assert totals.rate(600) == 4294967296.0 / 300.0
+    assert totals.rate(900) > 0.0
+    assert totals.rate(960) == 0.0
+}
+
+test "one minute uses completed seconds, handles late work and expires on idle" {
+    let w = RecentWork {}
+    assert w.rate(0)==0.0
+    w.add(180,40.0)
+    w.add(121,3.0)
+    w.add(121,2.0)
+    w.add(120,1.0)
+    w.add(119,200.0)
+    assert w.rate(180) == 6.0*4294967296.0/60.0
+    assert w.rate(181) == 45.0*4294967296.0/60.0
+    assert w.rate(241) == 0.0
+    w.add(305,5e19)
+    assert w.rate(306) == 5e19*4294967296.0/60.0
+    assert w.rate(366) == 0.0
+}

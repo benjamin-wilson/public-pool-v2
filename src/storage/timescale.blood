@@ -1,0 +1,403 @@
+namespace public_pool
+
+// These names are versioned independently of the original Public Pool ORM.
+// The operator provisions a dedicated PostgreSQL database with TimescaleDB.
+const PG_SCHEMA: str = r#"
+BEGIN;
+SELECT pg_advisory_xact_lock(5120950470001);
+CREATE TABLE IF NOT EXISTS pp_deployment(
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    network text NOT NULL, version integer NOT NULL, policy text NOT NULL DEFAULT ''
+);
+ALTER TABLE pp_deployment ADD COLUMN IF NOT EXISTS pool_since bigint;
+CREATE TABLE IF NOT EXISTS pp_journal_heads(
+    origin text PRIMARY KEY, sequence bigint NOT NULL CHECK(sequence > 0)
+);
+CREATE TABLE IF NOT EXISTS pp_pool_history(
+    span integer NOT NULL, bucket timestamptz NOT NULL,
+    credits numeric NOT NULL, shares bigint NOT NULL, best double precision NOT NULL,
+    PRIMARY KEY(span,bucket)
+);
+CREATE TABLE IF NOT EXISTS pp_addresses(
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, address text UNIQUE NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pp_workers(
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    address_id bigint NOT NULL REFERENCES pp_addresses, name text NOT NULL,
+    UNIQUE(address_id,name)
+);
+CREATE TABLE IF NOT EXISTS pp_sessions(
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    session text UNIQUE NOT NULL, worker_id bigint NOT NULL REFERENCES pp_workers,
+    extra1 text NOT NULL, agent text NOT NULL, tls boolean NOT NULL, started bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pp_templates(
+    id text PRIMARY KEY, created timestamptz NOT NULL DEFAULT now(), recipe jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pp_blocks(
+    hash text PRIMARY KEY, found_at bigint NOT NULL, data jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pp_records(
+    worker_id bigint PRIMARY KEY REFERENCES pp_workers, best double precision NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pp_best_difficulty ON pp_records(best DESC);
+CREATE TABLE IF NOT EXISTS pp_high_scores(
+    id integer PRIMARY KEY CHECK(id=1), data jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pp_shares(
+    accepted_at timestamptz NOT NULL,
+    address_id bigint NOT NULL, worker_id bigint NOT NULL, session_id bigint NOT NULL,
+    template_id text NOT NULL, job text NOT NULL,
+    credited bigint NOT NULL, actual double precision NOT NULL,
+    hash bytea NOT NULL CHECK(octet_length(hash)=32),
+    nonce bytea NOT NULL, extra2 bytea NOT NULL, version bytea NOT NULL, ntime bytea NOT NULL,
+    candidate boolean NOT NULL, assigned bigint, PRIMARY KEY(accepted_at, hash),
+    CONSTRAINT pp_share_work CHECK(
+        (credited>0 AND assigned IS NULL) OR
+        (credited=0 AND candidate AND assigned IS NOT NULL AND assigned>0))
+);
+-- Unqualified block solutions retain their original assignment separately.
+-- Add a nullable column to existing hypertables without rewriting old chunks.
+DO $upgrade$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='pp_shares'::regclass
+                   AND attname='assigned' AND NOT attisdropped) THEN
+        ALTER TABLE pp_shares ADD COLUMN assigned bigint;
+        ALTER TABLE pp_shares DROP CONSTRAINT IF EXISTS pp_shares_credited_check;
+        ALTER TABLE pp_shares ADD CONSTRAINT pp_share_work CHECK(
+            (credited>0 AND assigned IS NULL) OR
+            (credited=0 AND candidate AND assigned IS NOT NULL AND assigned>0)) NOT VALID;
+    END IF;
+END
+$upgrade$;
+SELECT create_hypertable('pp_shares','accepted_at',chunk_time_interval=>interval '1 hour',
+    if_not_exists=>true,create_default_indexes=>false);
+CREATE INDEX IF NOT EXISTS pp_worker_time ON pp_shares(worker_id,accepted_at DESC);
+CREATE INDEX IF NOT EXISTS pp_session_time ON pp_shares(session_id,accepted_at DESC);
+CREATE INDEX IF NOT EXISTS pp_address_time ON pp_shares(address_id,accepted_at DESC);
+-- Keep existing compressed chunks and their continuous aggregates intact.
+-- A raw share belongs to exactly one table, selected by the size of its
+-- assignment. Numeric has room for the full target-one microdifficulty.
+CREATE TABLE IF NOT EXISTS pp_wide_shares(
+    accepted_at timestamptz NOT NULL,
+    address_id bigint NOT NULL, worker_id bigint NOT NULL, session_id bigint NOT NULL,
+    template_id text NOT NULL, job text NOT NULL,
+    credited numeric(74,0) NOT NULL, actual double precision NOT NULL,
+    hash bytea NOT NULL CHECK(octet_length(hash)=32),
+    nonce bytea NOT NULL, extra2 bytea NOT NULL, version bytea NOT NULL, ntime bytea NOT NULL,
+    candidate boolean NOT NULL, assigned numeric(74,0), PRIMARY KEY(accepted_at, hash),
+    CHECK((credited>9223372036854775807 AND assigned IS NULL) OR
+          (credited=0 AND candidate AND assigned IS NOT NULL AND assigned>9223372036854775807))
+);
+SELECT create_hypertable('pp_wide_shares','accepted_at',chunk_time_interval=>interval '1 hour',
+    if_not_exists=>true,create_default_indexes=>false);
+CREATE INDEX IF NOT EXISTS pp_wide_worker_time ON pp_wide_shares(worker_id,accepted_at DESC);
+CREATE INDEX IF NOT EXISTS pp_wide_session_time ON pp_wide_shares(session_id,accepted_at DESC);
+CREATE INDEX IF NOT EXISTS pp_wide_address_time ON pp_wide_shares(address_id,accepted_at DESC);
+CREATE OR REPLACE VIEW pp_all_shares AS
+    SELECT * FROM pp_shares UNION ALL SELECT * FROM pp_wide_shares;
+CREATE TABLE IF NOT EXISTS pp_wide_history(
+    span integer NOT NULL, bucket timestamptz NOT NULL,
+    address_id bigint NOT NULL, worker_id bigint NOT NULL, credits numeric NOT NULL,
+    shares bigint NOT NULL, best double precision NOT NULL,
+    PRIMARY KEY(address_id,span,bucket,worker_id)
+);
+COMMIT;
+"#
+
+const PG_COLUMNSTORE: str = r#"
+ALTER TABLE pp_shares SET (
+    timescaledb.enable_columnstore=true,
+    timescaledb.segmentby='worker_id',
+    timescaledb.orderby='accepted_at DESC,hash'
+);
+CALL add_columnstore_policy('pp_shares',after=>interval '24 hours',if_not_exists=>true);
+"#
+
+// Every COPY is one transaction. The original microsecond and header hash
+// remain identical on every replay, including a lost COMMIT acknowledgement.
+const PG_STAGE: str = r#"
+CREATE TEMP TABLE pp_unpacked(
+    address text, worker text, session text, extra1 text, agent text, tls boolean, started bigint,
+    at_us bigint, job text, template_id text, credited bigint, actual double precision, hash bytea,
+    nonce bytea, extra2 bytea, version bytea, ntime bytea, candidate boolean, assigned bigint,
+    wide_credit text, wide_assigned text
+) ON COMMIT DELETE ROWS;
+CREATE TEMP TABLE pp_missing(
+    address text, worker text, session text, extra1 text, agent text, tls boolean, started bigint
+) ON COMMIT DELETE ROWS;
+CREATE FUNCTION pg_temp.pp_register() RETURNS void LANGUAGE plpgsql AS $body$
+BEGIN
+    INSERT INTO pg_temp.pp_missing
+    SELECT DISTINCT ON(u.session) u.address,u.worker,u.session,u.extra1,u.agent,u.tls,u.started
+    FROM pg_temp.pp_unpacked u
+    WHERE NOT EXISTS (SELECT FROM pp_sessions s WHERE s.session=u.session);
+    IF NOT FOUND THEN RETURN; END IF;
+
+    INSERT INTO pp_addresses(address)
+    SELECT DISTINCT u.address FROM pg_temp.pp_missing u
+    WHERE NOT EXISTS (SELECT FROM pp_addresses a WHERE a.address=u.address)
+    ON CONFLICT DO NOTHING;
+    INSERT INTO pp_workers(address_id,name)
+    SELECT DISTINCT a.id,u.worker FROM pg_temp.pp_missing u
+    JOIN pp_addresses a ON a.address=u.address
+    WHERE NOT EXISTS (SELECT FROM pp_workers w WHERE w.address_id=a.id AND w.name=u.worker)
+    ON CONFLICT DO NOTHING;
+    INSERT INTO pp_sessions(session,worker_id,extra1,agent,tls,started)
+    SELECT u.session,w.id,u.extra1,u.agent,u.tls,u.started
+    FROM pg_temp.pp_missing u JOIN pp_addresses a ON a.address=u.address
+    JOIN pp_workers w ON w.address_id=a.id AND w.name=u.worker
+    ON CONFLICT DO NOTHING;
+END
+$body$;
+"#
+
+// Resolve addresses and workers only for sessions we have not seen before.
+// Filter unchanged records before ON CONFLICT to avoid locking every row.
+const PG_APPLY: str = r#"
+SELECT pg_temp.pp_register();
+WITH added AS (
+    INSERT INTO pp_shares
+    SELECT to_timestamp(u.at_us/1000000)+(u.at_us%1000000)*interval '1 microsecond',
+           w.address_id,w.id,s.id,u.template_id,u.job,u.credited,u.actual,
+           u.hash,u.nonce,u.extra2,u.version,u.ntime,u.candidate,u.assigned
+    FROM pg_temp.pp_unpacked u
+    JOIN pp_sessions s ON s.session=u.session
+    JOIN pp_workers w ON w.id=s.worker_id WHERE u.credited IS NOT NULL
+    ON CONFLICT DO NOTHING RETURNING worker_id,accepted_at,credited,actual
+)
+"#
+
+const PG_WIDE_APPLY: str = r#"
+WITH added AS (
+    INSERT INTO pp_wide_shares
+    SELECT to_timestamp(u.at_us/1000000)+(u.at_us%1000000)*interval '1 microsecond',
+           w.address_id,w.id,s.id,u.template_id,u.job,u.wide_credit::numeric,u.actual,
+           u.hash,u.nonce,u.extra2,u.version,u.ntime,u.candidate,u.wide_assigned::numeric
+    FROM pg_temp.pp_unpacked u
+    JOIN pp_sessions s ON s.session=u.session
+    JOIN pp_workers w ON w.id=s.worker_id WHERE u.wide_credit IS NOT NULL
+    ON CONFLICT DO NOTHING RETURNING address_id,worker_id,accepted_at,credited,actual
+), worker_totals AS (
+    INSERT INTO pp_wide_history(span,bucket,address_id,worker_id,credits,shares,best)
+    SELECT span,time_bucket(span*interval '1 second',accepted_at),address_id,worker_id,
+           sum(credited),count(*),max(actual)
+    FROM added CROSS JOIN (VALUES (60),(600),(3600),(86400)) AS spans(span)
+    GROUP BY 1,2,3,4
+    ON CONFLICT(address_id,span,bucket,worker_id) DO UPDATE SET
+        credits=pp_wide_history.credits+excluded.credits,
+        shares=pp_wide_history.shares+excluded.shares,best=greatest(pp_wide_history.best,excluded.best)
+)
+"#
+
+const PG_ROLLUP: str = r#"
+, minutes AS (
+    SELECT date_trunc('minute',accepted_at) AS minute,sum(credited) credits,
+           count(*) shares,max(actual) best FROM added GROUP BY 1
+), rollup AS (
+    INSERT INTO pp_pool_history(span,bucket,credits,shares,best)
+    SELECT span,time_bucket(span*interval '1 second',minute),sum(credits),sum(shares),max(best)
+    FROM minutes CROSS JOIN (VALUES (60),(600),(3600),(86400)) AS spans(span)
+    GROUP BY 1,2
+    ON CONFLICT(span,bucket) DO UPDATE SET
+      credits=pp_pool_history.credits+excluded.credits,
+      shares=pp_pool_history.shares+excluded.shares,
+      best=greatest(pp_pool_history.best,excluded.best)
+), maxima AS (
+    SELECT worker_id,max(actual) AS best FROM added GROUP BY worker_id
+)
+INSERT INTO pp_records(worker_id,best)
+SELECT m.worker_id,m.best FROM maxima m
+WHERE NOT EXISTS (SELECT FROM pp_records r WHERE r.worker_id=m.worker_id AND r.best >= m.best)
+ON CONFLICT(worker_id) DO UPDATE SET best=excluded.best WHERE pp_records.best < excluded.best;
+"#
+
+const PG_TEMPLATES: str = r#"
+INSERT INTO pp_templates(id,recipe)
+SELECT v->>'id',v FROM jsonb_array_elements($1::jsonb->'templates') v
+ON CONFLICT DO NOTHING;
+"#
+const PG_BLOCKS: str = r#"
+INSERT INTO pp_blocks(hash,found_at,data)
+SELECT v->>'hash',(v->>'at')::bigint,v FROM jsonb_array_elements($1::jsonb->'blocks') v
+ON CONFLICT(hash) DO UPDATE SET data=excluded.data;
+"#
+
+priv fn configure_policy(db: u64, cfg: Config) needs { Native } fails { DbError } {
+    let signature = "v3/${cfg.raw_days}/${cfg.minute_days}/${cfg.ten_days}/${cfg.hour_days}/${cfg.daily_days}"
+    let previous = scalar(db, "SELECT policy FROM pp_deployment", .None)?
+    if previous == signature { return }
+    if previous.is_empty() { execute(db, PG_COLUMNSTORE)? }
+    if !previous.starts_with("v3/") {
+        execute(db,PG_COLUMNSTORE.replace("pp_shares","pp_wide_shares"))?
+    }
+    execute(db,"SELECT remove_retention_policy('pp_wide_shares',if_exists=>true)")?
+    execute(db,"SELECT add_retention_policy('pp_wide_shares',drop_after=>interval '${cfg.raw_days} days',if_not_exists=>true)")?
+    let names = ["pp_shares","pp_1m","pp_10m","pp_1h","pp_1d"]
+    let spans = ["","1 minute","10 minutes","1 hour","1 day"]
+    let schedules = ["","1 minute","5 minutes","30 minutes","1 hour"]
+    let days = [cfg.raw_days,cfg.minute_days,cfg.ten_days,cfg.hour_days,cfg.daily_days]
+    for i in 0..5 {
+        let name = names[i]
+        if i > 0 {
+            // Raw retention can exceed minute retention. A ten-minute view
+            // built from raw data can still repair older journal deliveries.
+            let source = if i <= 2 { 0u64 } else { i-1 }
+            let col = if source == 0 { "accepted_at" } else { "bucket" }
+            let measures = if source == 0 { "sum(credited) credits,count(*) shares,max(actual) best" }
+                else { "sum(credits) credits,sum(shares) shares,max(best) best" }
+            execute(db, "CREATE MATERIALIZED VIEW IF NOT EXISTS $name
+                WITH (timescaledb.continuous,timescaledb.materialized_only=false)
+                AS SELECT time_bucket('${spans[i]}',$col) AS bucket,address_id,worker_id,$measures
+                FROM ${names[source]} GROUP BY 1,2,3 WITH NO DATA")?
+            // Never refresh over dropped source chunks. Pre-v2 deployments
+            // may still have the 10m aggregate on top of the 1m view.
+            if i == 2 && scalar(db, "SELECT hypertable_name FROM timescaledb_information.continuous_aggregates
+                    WHERE view_schema=current_schema() AND view_name='pp_10m'", .None)? != names[0] {
+                source = 1
+            }
+            let depth = days[source]
+            if i == 1 { depth = std.num.min(depth, days[i]) }
+            execute(db, "SELECT remove_continuous_aggregate_policy('$name',if_exists=>true)")?
+            execute(db, "SELECT add_continuous_aggregate_policy('$name',start_offset=>interval '$depth days',
+                end_offset=>interval '${spans[i]}',schedule_interval=>interval '${schedules[i]}',if_not_exists=>true)")?
+        }
+        execute(db, "SELECT remove_retention_policy('$name',if_exists=>true)")?
+        if days[i] != 0 {
+            execute(db, "SELECT add_retention_policy('$name',drop_after=>interval '${days[i]} days')")?
+        }
+    }
+    bind(db, r#"UPDATE pp_deployment SET policy=$1"#, signature)?
+}
+
+fn connect_server(cfg: Config) -> u64 needs { Native } fails { DbError } {
+    let db = Native.db_open(cfg.postgres, 2)
+    if db == 0 { fail DbError {} }
+    errdefer Native.db_close(db)
+    execute(db, "SET client_min_messages=warning; SET statement_timeout='30s'; SET lock_timeout='3s'; SET TIME ZONE 'UTC'")?
+    execute(db, PG_SCHEMA)?
+    bind(db, r#"INSERT INTO pp_deployment(network,version) VALUES($1,1) ON CONFLICT DO NOTHING"#, cfg.network)?
+    if scalar(db, "SELECT network FROM pp_deployment WHERE version=1", .None)? != cfg.network { fail DbError {} }
+    // Existing databases use the worker views for buckets that began
+    // before this upgrade. Fresh pools can serve every range directly.
+    execute(db,"UPDATE pp_deployment SET pool_since=CASE WHEN EXISTS(SELECT FROM pp_records)
+        THEN ceil(extract(epoch FROM now()))::bigint ELSE 0 END WHERE pool_since IS NULL")?
+    configure_policy(db,cfg)?
+    execute(db, PG_STAGE)?
+    db
+}
+
+fn replicate_one(local: u64, db: u64) -> bool needs { Native } fails { DbError } {
+    let id = scalar(local, "SELECT seq FROM outbox ORDER BY seq LIMIT 1", .None)?
+    if id == "" { return false }
+    let meta = scalar(local, "SELECT data FROM outbox WHERE seq=?1", .Some(id.clone()))?
+    let payload = scalar_bytes(local, "SELECT payload FROM outbox WHERE seq=?1", .Some(id.clone()))?
+    let batch = try { read_journal(meta,move payload)? } catch { _ => fail DbError {} }
+    execute(db, "BEGIN")?
+    // A single writer numbers batches in commit order for this run. Even
+    // after raw retention expires, a lost COMMIT response must never add
+    // the same work again or revert a later block status.
+    let fresh = batch.origin == 0 || scalar(db,
+        "INSERT INTO pp_journal_heads(origin,sequence) VALUES ('${batch.origin}',${batch.sequence})
+        ON CONFLICT(origin) DO UPDATE SET sequence=excluded.sequence
+        WHERE pp_journal_heads.sequence < excluded.sequence RETURNING 1",.None)? == "1"
+    if fresh && batch.count != 0 {
+        let copy = if batch.format == 1 {
+            "COPY pg_temp.pp_unpacked(address,worker,session,extra1,agent,tls,started,
+             at_us,job,template_id,credited,actual,hash,nonce,extra2,version,ntime,candidate)
+             FROM STDIN (FORMAT BINARY)"
+        } else if batch.format == COPY_FORMAT {
+            "COPY pg_temp.pp_unpacked(address,worker,session,extra1,agent,tls,started,
+             at_us,job,template_id,credited,actual,hash,nonce,extra2,version,ntime,candidate,assigned)
+             FROM STDIN (FORMAT BINARY)"
+        } else { "COPY pg_temp.pp_unpacked FROM STDIN (FORMAT BINARY)" }
+        if Native.pg_copy(db,copy,batch.rows).to_u64() != batch.count { fail DbError {} }
+        execute(db, "$PG_APPLY$PG_ROLLUP")?
+        if batch.format == WIDE_COPY_FORMAT { execute(db,"$PG_WIDE_APPLY$PG_ROLLUP")? }
+    }
+    if fresh && batch.templates { bind(db,PG_TEMPLATES,meta)? }
+    if fresh && batch.blocks { bind(db,PG_BLOCKS,meta)? }
+    if fresh && batch.scores {
+        bind(db,"INSERT INTO pp_high_scores VALUES(1,$1::jsonb->'scores')
+            ON CONFLICT(id) DO UPDATE SET data=excluded.data",meta)?
+    }
+    execute(db,"COMMIT")?
+    // The next launch may repeat this batch after a crash between these
+    // two commits. Only newly inserted rows update the aggregate records.
+    bind(local, "DELETE FROM outbox WHERE seq=?1", id)?
+    true
+}
+
+fn expire_server(db: u64, cfg: Config) needs { Native } fails { DbError } {
+    let spans = [60u64,600,3600,86400]
+    let days = [cfg.minute_days,cfg.ten_days,cfg.hour_days,cfg.daily_days]
+    for i in 0..4 {
+        if days[i] != 0 {
+            execute(db, "DELETE FROM pp_pool_history WHERE span=${spans[i]}
+                AND bucket < now()-interval '${days[i]} days'-interval '${spans[i]} seconds'")?
+            execute(db, "DELETE FROM pp_wide_history WHERE span=${spans[i]}
+                AND bucket < now()-interval '${days[i]} days'-interval '${spans[i]} seconds'")?
+        }
+    }
+    // A template is usable for at most five minutes. Preserve an hour of
+    // margin before the oldest retained raw chunk, including when a job
+    // policy is delayed. This never scans billions of hashes for each ID.
+    execute(db, "DELETE FROM pp_templates WHERE created < now()-interval '${cfg.raw_days+1} days'
+        AND created < (SELECT coalesce(min(range_start),now())-interval '1 hour'
+            FROM timescaledb_information.chunks WHERE hypertable_schema=current_schema()
+            AND hypertable_name IN ('pp_shares','pp_wide_shares'))")?
+}
+
+fn replicate(cfg: Config, hub: Hub) needs { std.sys.Clock, Native, std.sys.Stdio } {
+    let db = 0u64
+    let local = 0u64
+    defer Native.db_close(db)
+    defer Native.db_close(local)
+    let cleanup = 0u64
+    let next_ping = 0u64
+    while true {
+        if !hub.local_ok.load(.Acquire) {
+            if hub.writer_done.load(.Acquire) { break }
+            sleep_ms(50)
+            continue
+        }
+        if local == 0 { local = Native.db_open(cfg.database, 1) }
+        if db == 0 {
+            db = connect_server(cfg) ?? 0
+            if db != 0 { restore_scores(db,hub,true,true) }
+        }
+        if db == 0 || local == 0 {
+            if Native.stopping() != 0 { break }
+            std.sys.Stdio.eprintln("TimescaleDB unavailable. Retaining batches in SQLite.")
+            sleep_ms(2000)
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= cleanup {
+            let _ = try expire_server(db,cfg)
+            cleanup = now + 3600*SECOND
+        }
+        let finished = hub.writer_done.load(.Acquire)
+        let sent = try {
+            if now >= next_ping {
+                execute(db,"SELECT 1")?
+                next_ping = now + 5*SECOND
+            }
+            replicate_one(local, db)?
+        } catch { _ => {
+            hub.pg_ok.store(false, .Release)
+            Native.db_close(db)
+            Native.db_close(local)
+            db = 0
+            local = 0
+            if Native.stopping() != 0 { break }
+            sleep_ms(1000)
+            continue
+        } }
+        hub.pg_ok.store(true, .Release)
+        if !sent {
+            if finished { break }
+            sleep_ms(25)
+        }
+    }
+}

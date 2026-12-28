@@ -1,0 +1,330 @@
+namespace public_pool
+
+struct Peer {
+    io: Socket
+    session: Session
+    last_rx: u64
+    rate_window: u64 = 0
+    messages: u64 = 0
+    bad: u64 = 0
+    classify: bool = false
+    saw_frame: bool = false
+}
+
+priv fn timeout_reason(p: Peer, idle_seconds: u64, now: u64) -> Option<CloseReason> {
+    if p.io.waiting && now >= p.io.blocked_since && now - p.io.blocked_since > 10*SECOND {
+        return .Some(.WriteTimeout)
+    }
+    let pending = p.session.login == ""
+    let timeout = if pending { 15*SECOND } else { idle_seconds*SECOND }
+    if now >= p.last_rx && now - p.last_rx > timeout {
+        if pending { return .Some(.AuthTimeout) }
+        return .Some(.IdleTimeout)
+    }
+    .None
+}
+
+priv fn disconnect(mut clients: Map<u64,Peer>, closing: Closing, mut poll: std.sys.Poller, hub: Hub,
+        mut stats: WorkerReport) needs { Native, std.sys.Net, std.sys.Poll } {
+    // A failed broadcast and a sweep may both flag the same client.
+    let .Some(p) = clients.remove(closing.token) else { return }
+    if closing.reason is .AuthTimeout { stats.login_timeouts.expired(p) }
+    if p.session.awaiting_share.is_some() {
+        stats.first_shares.waiting -= 1
+        stats.first_shares.closed_without_share += 1
+    }
+    stats.closed(closing.reason, p.session.login != "")
+    p.io.close(mut poll)
+    let _ = hub.active.fetch_sub(1, .Relaxed)
+    if p.session.login != "" { emit(hub, .Disconnect(p.session.session_id.clone())) }
+}
+
+priv fn join_client(cfg: Config, hub: Hub, mut clients: Map<u64,Peer>, mut poll: std.sys.Poller,
+    pending: Pending, ctx: u64, now: u64) -> bool needs { Native, std.sys.Poll } {
+    let serial = hub.extranonce.fetch_add(1, .Relaxed)
+    if serial >= 4294967296 { return false }
+    let token = serial + 1
+    let extra = ((hub.run_id & 0xffffffff) + serial).to_u32()
+    let tls = if pending.tls { Native.tls_new(ctx) } else { 0u64 }
+    if pending.tls && tls == 0 { return false }
+    if (try std.sys.Poll.register(mut poll, pending.raw, std.sys.Token { raw: token },
+            std.sys.Interest.of(.Readable))).is_err() {
+        if tls != 0 { Native.tls_free(tls) }
+        return false
+    }
+    clients.insert(token, Peer {
+        io: Socket { raw: pending.raw, token, tls },
+        session: new_session(cfg, hub.run_id, extra, pending.tls), last_rx: now,
+        classify: !pending.tls && cfg.binary_upstream != ""
+    })
+    true
+}
+
+priv fn receive(mut p: Peer, cfg: Config, hub: Hub, mut book: Book, mut stats: WorkerReport,
+        now: u64) -> Option<CloseReason> needs { Native, std.sys.Net, std.sys.Clock } {
+    if now - p.rate_window >= SECOND { p.rate_window = now; p.messages = 0 }
+    let wall_us = std.sys.Clock.wall().ns.to_u64()/1000
+    let from = 0u64
+    let length = p.io.input.len()
+    while from < length {
+        let end = std.bytes.find_byte(p.io.input, from, length, 10)
+        if end-from > MAX_FRAME { return .Some(.ProtocolLimit) }
+        if end == length { break }
+        p.saw_frame = true
+        p.messages += 1
+        if p.messages > 64 { return .Some(.ProtocolLimit) }
+        let reply = try {
+            p.session.message(p.io.input.view_of()[from..end], cfg, hub, mut book, mut stats, now, wall_us)?
+        } catch { _ => {
+            p.bad += 1
+            if p.bad > 3 { return .Some(.ProtocolLimit) }
+            reject("null", 20, "Malformed request")
+        } }
+        if !p.io.queue(reply) { return .Some(.WriteFailure) }
+        if p.session.login != "" { p.last_rx = now }
+        from = end+1
+    }
+    if from != 0 { p.io.input.consume(from) }
+    if !p.io.finish_read() { return .Some(.WriteFailure) }
+    .None
+}
+
+priv fn broadcast(cfg: Config, hub: Hub, mut book: Book, mut clients: Map<u64,Peer>,
+        mut poll: std.sys.Poller, mut stats: WorkerReport, mut dead: Vec<Closing>)
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let current = hub.archive.with { mut a => book.acquire(mut a) }
+    let .Some(work) = move current else { return }
+    let started = work.published_ns
+    stats.generation = work.generation
+    stats.first_us = 0
+    stats.sent = 0
+    stats.delays = [0u32; 512]
+    stats.last_us = 0
+    stats.connections = clients.len()
+    book.update(move work, cfg.fee)
+    let now = std.sys.Clock.now()
+    clients.for_each_mut { _, mut peer =>
+        if peer.session.login == "" || peer.io.closing { return }
+        if (peer.session.negotiated & book.roll_mask) != peer.session.mask {
+            // Mask updates are ordered control frames. A slow reader may
+            // coalesce jobs, but must never coalesce away a mask change.
+            let mask = peer.session.mask_update(book.roll_mask)
+            if !peer.io.queue(mask) { dead.push(Closing { token: peer.io.token, reason: .WriteFailure }); return }
+        }
+        let queued = true
+        if peer.io.tls == 0 && !peer.io.waiting {
+            peer.session.record(stats.generation, now)
+            peer.io.output.push_str(book.head)
+            peer.io.output.push_str(peer.session.payout.encoded)
+            peer.io.output.push_str(book.tail)
+        } else {
+            // A replacement must preserve a clean boundary the client missed.
+            let force = peer.io.pending_job != ""
+            let msg = peer.session.issue(book, cfg.fee, now, force)
+            queued = peer.io.notify(move msg)
+        }
+        if !queued || !peer.io.flush(mut poll, now) {
+            dead.push(Closing { token: peer.io.token, reason: .WriteFailure })
+        } else if !peer.io.waiting {
+            let elapsed = (std.sys.Clock.now()-started)/1000
+            stats.delays[std.num.min(elapsed/500,511)] += 1
+            if stats.sent == 0 { stats.first_us = elapsed }
+            stats.sent += 1
+        }
+    }
+    stats.last_us = (std.sys.Clock.now()-started)/1000
+}
+
+fn worker(cfg: Config, hub: Hub, lane: Lane, ctx: u64, authority: u64) needs {
+    Native, std.sys.Net, std.sys.Poll, std.sys.Clock
+} fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    let signal = poll.waker(std.sys.WAKE_TOKEN)?
+    lane.waker.with { mut slot =>
+        let old = std.mem.replace(mut slot, Option.Some(move signal))
+        if move old is .Some(w) { std.sys.Waker.release(move w) }
+    }
+    let clients = Map.new<u64,Peer>()
+    defer {
+        for p in clients.values_view() {
+            p.io.close(mut poll)
+            if p.session.login != "" { emit(hub, .Disconnect(p.session.session_id.clone())) }
+        }
+    }
+    let pipes = Map.new<u64,BinaryPipe>()
+    defer {
+        for b in pipes.values_view() { b.close(mut poll,hub) }
+    }
+    let expired = Vec.new<u64>()
+    let book = Book {}
+    defer book.release_payloads(hub)
+    let stats = WorkerReport {}
+    let native = Map.new<u64,Sv2Peer>()
+    let next_sv2 = SV2_TOKEN
+    defer {
+        for p in native.values_view() { p.close(hub,mut poll,mut stats.sv2) }
+    }
+    let events = Vec.with_capacity<std.sys.PollEvent>(512)
+    let scratch = std.bytes.Bytes.with_capacity(8192)
+    let dead = Vec.new<Closing>()
+    let sweep = 0u64
+    let return_next = 0u64
+    let returned = false
+    while Native.stopping() == 0 {
+        let now = std.sys.Clock.now()
+        if stats.generation != hub.generation.load(.Acquire) {
+            broadcast(cfg, hub, mut book, mut clients, mut poll, mut stats, mut dead)
+            if authority != 0 && !book.works.is_empty() {
+                sv2_tick(mut native,cfg,hub,book,mut poll,mut stats.sv2,std.sys.Clock.now(),true)
+                stats.connections += native.len()
+            }
+            lane.report.with { mut r => r = stats.clone() }
+            now = std.sys.Clock.now()
+        }
+        let admitted = 0u64
+        for _ in 0..128 {
+            let .Ok(pending) = lane.pending.try_recv() else { break }
+            admitted += 1
+            if pending.sv2 {
+                next_sv2 += 1
+                if authority == 0 || !join_sv2(mut native,mut poll,pending.raw,next_sv2,now,mut stats.sv2) {
+                    std.sys.Net.close_quiet(std.os.from_raw(pending.raw))
+                    let _ = hub.active.fetch_sub(1,.Relaxed)
+                    stats.dropped += 1
+                }
+                continue
+            }
+            if !join_client(cfg, hub, mut clients, mut poll, pending, ctx, now) {
+                std.sys.Net.close_quiet(std.os.from_raw(pending.raw))
+                let _ = hub.active.fetch_sub(1, .Relaxed)
+                stats.sessions.setup_failure += 1
+                stats.dropped += 1
+            } else { stats.sessions.opened += 1 }
+        }
+        let boundary = hub.return_before.load(.Acquire)
+        if !returned && boundary != 0 && now>=return_next {
+            // After the upstream route is restored, release plain V1 in
+            // bounded batches. Never interrupt a binary or TLS stream.
+            let batch = 0u64
+            let pending = false
+            for token in clients.keys_view() {
+                if token >= boundary { continue }
+                if clients.get_view(token) is .Some(p) {
+                    if p.classify { pending = true; continue }
+                    if p.io.tls == 0 {
+                        dead.push(Closing { token, reason: .Return })
+                        batch += 1
+                        if batch >= 128 { break }
+                    }
+                }
+            }
+            if batch == 0 && !pending {
+                returned = true
+                let _ = hub.returning_lanes.fetch_sub(1,.Release)
+            }
+            return_next = now + 100000000
+        }
+        if now >= sweep {
+            if authority != 0 { sv2_tick(mut native,cfg,hub,book,mut poll,mut stats.sv2,now,false) }
+            pipes.for_each_mut { token, mut b =>
+                if !b.keep(cfg,hub,mut poll,now) { expired.push(token) }
+            }
+            for token in expired {
+                if pipes.remove(token) is .Some(b) {
+                    b.close(mut poll,hub)
+                    let _ = hub.binary_failures.fetch_add(1,.Relaxed)
+                }
+            }
+            expired.clear()
+            clients.for_each_mut { _, mut p =>
+                if timeout_reason(p, cfg.idle_seconds, now) is .Some(reason) {
+                    dead.push(Closing { token: p.io.token, reason })
+                } else if !p.io.waiting && hub.online.load(.Acquire) && p.session.retarget(cfg, now) {
+                    let adjustment = p.session.adjust(cfg, hub, mut book, now)
+                    if !p.io.queue(adjustment) || !p.io.flush(mut poll, now) {
+                        dead.push(Closing { token: p.io.token, reason: .WriteFailure })
+                    }
+                }
+            }
+            stats.connections = clients.len()+native.len()
+            lane.report.with { mut r => r = stats.clone() }
+            sweep = now + SECOND
+        }
+        for closing in dead {
+            disconnect(mut clients, closing, mut poll, hub, mut stats)
+        }
+        dead.clear()
+        let wait_ns = if admitted == 128 { 0u64 } else { 100000000u64 }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))?
+        for e in events {
+            if stats.generation != hub.generation.load(.Acquire) { break }
+            if e.token == std.sys.WAKE_TOKEN { continue }
+            let stamp = std.sys.Clock.now()
+            if e.token.raw >= SV2_TOKEN {
+                sv2_event(mut native,authority,e,cfg,hub,mut book,mut poll,mut scratch,mut stats.sv2,stamp)
+                continue
+            }
+            let .Some(i) = clients.index_of_opt(e.token.raw) else {
+                let token = e.token.raw & (UPSTREAM_TOKEN-1)
+                if pipes.index_of_opt(token) is .Some(index) {
+                    let keep = false
+                    pipes.with_value_mut(index) { mut b =>
+                        keep = b.pump(hub,e, mut poll, mut scratch, stamp)
+                    }
+                    if !keep {
+                        if pipes.remove(token) is .Some(b) {
+                            if b.connecting { let _ = hub.binary_failures.fetch_add(1,.Relaxed) }
+                            b.close(mut poll,hub)
+                        }
+                    }
+                }
+                continue
+            }
+            let binary = false
+            let end: Option<CloseReason> = .None
+            clients.with_value_mut(i) { mut p =>
+                // FIN can accompany a miner's final complete submit.
+                if e.readable && !p.io.closing {
+                    if !p.io.read(mut scratch) { end = .Some(.PeerOrReadError); return }
+                    if p.classify {
+                        match first_frame(p.io.input) {
+                            .Wait => return,
+                            .Binary => { binary = true; return },
+                            .Local => { p.classify = false }
+                        }
+                    }
+                    end = receive(mut p, cfg, hub, mut book, mut stats, stamp)
+                }
+                if end.is_some() { return }
+                if e.error || (e.hangup && !e.readable) { end = .Some(.PeerOrReadError); return }
+                if !p.io.flush(mut poll, stamp) {
+                    end = if p.io.closing && p.io.output.is_empty() { .Some(.PeerOrReadError) } else { .Some(.WriteFailure) }
+                }
+            }
+            if binary {
+                if clients.remove(e.token.raw) is .Some(p) {
+                    let Peer { io, .. } = move p
+                    start_binary(cfg, hub, mut poll, mut pipes, move io, stamp)
+                }
+            } else if end is .Some(reason) {
+                disconnect(mut clients, Closing { token: e.token.raw, reason }, mut poll, hub, mut stats)
+            }
+        }
+    }
+}
+
+test "login, write and authenticated idle deadlines stay independent" {
+    let p = Peer { io: Socket { raw: -1, token: 1 }, session: new_session(Config {},1,2,false), last_rx: SECOND }
+    assert timeout_reason(p,3600,16*SECOND).is_none()
+    let .Some(auth) = timeout_reason(p,3600,17*SECOND) else { assert false; return }
+    assert auth is .AuthTimeout
+    p.session.login = "miner"
+    assert timeout_reason(p,3600,1000*SECOND).is_none()
+    let .Some(idle) = timeout_reason(p,3600,3602*SECOND) else { assert false; return }
+    assert idle is .IdleTimeout
+    p.io.waiting = true
+    p.io.blocked_since = SECOND
+    let .Some(write) = timeout_reason(p,3600,12*SECOND) else { assert false; return }
+    assert write is .WriteTimeout
+}

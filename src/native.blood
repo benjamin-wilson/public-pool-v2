@@ -1,0 +1,59 @@
+namespace public_pool
+
+shareable extern service Native {
+    fn sv2_authority(path: [u8], create: i32, mut pubkey: [u8]) -> u64 = "pp_sv2_authority"
+    fn sv2_release(ctx: u64) = "pp_sv2_release"
+    fn sv2_accept(ctx: u64, src: [u8], mut dst: [u8]) -> u64 = "pp_sv2_accept"
+    fn sv2_free(state: u64) = "pp_sv2_free"
+    fn sv2_header(state: u64, src: [u8]) -> u64 = "pp_sv2_header"
+    fn sv2_record(state: u64, seal: i32, src: [u8], mut dst: [u8]) -> i32 = "pp_sv2_record"
+    fn tls_context(chain: [u8], key: [u8]) -> u64 = "pp_tls_context"
+    fn tls_release(ctx: u64) = "pp_tls_release"
+    fn tls_new(ctx: u64) -> u64 = "pp_tls_new"
+    fn tls_free(session: u64) = "pp_tls_free"
+    fn tls_trim(session: u64) = "pp_tls_trim"
+    fn tls_feed(session: u64, src: [u8]) -> i32 = "pp_tls_feed"
+    fn tls_read(session: u64, mut dst: [u8]) -> i32 = "pp_tls_read"
+    fn tls_finish(session: u64) -> i32 = "pp_tls_finish"
+    fn tls_write(session: u64, data: [u8]) -> i32 = "pp_tls_write"
+    fn tls_drain(session: u64, mut dst: [u8]) -> i32 = "pp_tls_drain"
+    fn pq_init() -> i32 = "pp_pq_init"
+    fn db_open(path: [u8], mode: i32) -> u64 = "pp_db_open"
+    fn db_query(db: u64, sql: [u8], value: [u8], mode: i32) -> i64 = "pp_db_query"
+    fn db_pair(db: u64, sql: [u8], a: [u8], b: [u8]) -> i32 = "pp_db_pair"
+    fn db_copy(db: u64, mut dst: [u8]) -> i32 = "pp_db_copy"
+    fn db_close(db: u64) = "pp_db_close"
+    fn pg_copy(db: u64, sql: [u8], payload: [u8]) -> i32 = "pp_pg_copy"
+    fn socket_limit(id: u64) = "pp_socket_limit"
+    fn setup(sockets: u64) -> i32 = "pp_init"
+    fn cores() -> u64 = "pp_cores"
+    fn random() -> u64 = "pp_random"
+    fn enable_return() -> i32 = "pp_enable_return"
+    fn return_requested() -> i32 = "pp_return_requested"
+    fn stopping() -> i32 = "pp_stopping"
+    fn stop() = "pp_stop"
+    fn http_open(url: [u8]) -> u64 = "pp_http_open"
+    fn http_call(handle: u64, auth: [u8], body: [u8], ms: u64, urgent: i32) -> i64 = "pp_http_call"
+    fn http_copy(handle: u64, mut dst: [u8]) -> i32 = "pp_http_copy"
+    fn http_close(handle: u64) = "pp_http_close"
+    fn zmq_open(url: [u8]) -> u64 = "pp_zmq_open"
+    fn zmq_wait(handle: u64, mut hash: [u8]) -> i32 = "pp_zmq_wait"
+    fn zmq_close(handle: u64) = "pp_zmq_close"
+    fn ipc_init() -> i32 = "pp_ipc_init"
+    fn ipc_open(path: [u8]) -> u64 = "pp_ipc_open"
+    fn ipc_wait(handle: u64, mut hash: [u8]) -> i32 = "pp_ipc_wait"
+    fn ipc_close(handle: u64) = "pp_ipc_close"
+    fn sha256d(data: [u8], mut out: [u8]) -> i32 = "pp_sha256d"
+}
+
+fn hash256(data: [u8]) -> [u8; 32] needs { Native } {
+    let out = [0u8; 32]
+    assert Native.sha256d(data, mut out) == 1
+    out
+}
+
+test "OpenSSL double SHA-256" {
+    provide { Native } {
+        assert std.enc.hex_32(hash256("")) == "5df6e0e2761359d30a8275058e299fcc0381534545f55cf43e41983f5d4c9456"
+    }
+}

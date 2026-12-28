@@ -1,0 +1,183 @@
+namespace public_pool
+
+struct Response {
+    deferred: bool = false
+    code: u64 = 200
+    mime: str = "application/json"
+    body: str
+}
+
+priv fn unavailable() -> Response {
+    Response { code: 503, body: "{\"error\":\"Data not available\"}" }
+}
+
+// A separate admission indicator allows an operator to restore the
+// original route without interrupting mining when storage falls behind.
+fn can_admit(cfg: Config, hub: Hub) -> bool {
+    hub.online.load(.Acquire) && !hub.failed.load(.Acquire) && hub.returning_lanes.load(.Acquire)==0 &&
+        hub.generation.load(.Acquire) != 0 && hub.active.load(.Relaxed) < cfg.limit &&
+        hub.active.load(.Relaxed)+hub.sv2_channels.load(.Relaxed) < 1000000 &&
+        hub.events.len() < EVENT_WATERMARK*4/5 &&
+        hub.local_ok.load(.Acquire) && (!cfg.server || hub.pg_ok.load(.Acquire)) &&
+        hub.missed.load(.Relaxed) == 0 && hub.missed_shares.load(.Relaxed) == 0 &&
+        hub.dispatch_errors.load(.Relaxed) == 0 && hub.missed_block_writes.load(.Relaxed) == 0 &&
+        hub.persist.len() < SHARE_WATERMARK*4/5 && hub.candidates.len() < CANDIDATE_LIMIT &&
+        (!cfg.server || hub.journal_shares.load(.Relaxed) < SHARE_WATERMARK)
+}
+
+fn route(cfg: Config, hub: Hub, token: u64, uri: str, now: u64, ns: u64, uptime: u64)
+    -> Response needs { Native } {
+    let .Ok(q) = try web_query(uri) else { return Response { code: 400, body: "{}" } }
+    let WebQuery { path, range, offset, before } = move q
+    if path == "/" { return Response { mime: "text/html; charset=utf-8", body: HTML } }
+    if path == "/terms" || path == "/terms.html" { return Response { mime: "text/html; charset=utf-8", body: TERMS } }
+    if path == "/qr-code-ln.svg" { return Response { mime: "image/svg+xml", body: DONATE_LN } }
+    if path == "/qr-code-onchain.svg" { return Response { mime: "image/svg+xml", body: DONATE_CHAIN } }
+    if path == "/app.js" { return Response { mime: "text/javascript; charset=utf-8", body: JAVASCRIPT } }
+    if path == "/particles.js" { return Response { mime: "text/javascript; charset=utf-8", body: PARTICLES } }
+    if path == "/style.css" { return Response { mime: "text/css; charset=utf-8", body: CSS } }
+    if path == "/logo.svg" { return Response { mime: "image/svg+xml", body: LOGO } }
+    if path == "/health/live" { return Response { body: "{\"live\":true}" } }
+    if path == "/health/admit" {
+        if !can_admit(cfg,hub) { return unavailable() }
+        return Response { body: "{\"admit\":true}" }
+    }
+    if path == "/health/ready" {
+        if !hub.online.load(.Acquire) { return unavailable() }
+        return Response { body: "{\"ready\":true}" }
+    }
+    if path == "/metrics" && cfg.metrics {
+        return Response { mime: "text/plain; version=0.0.4", body: metrics(cfg,hub,now,uptime) }
+    }
+    if path == "/api/v1/diagnostics" { return Response { body: std.json.encode(diagnostics(cfg,hub)) } }
+    if path == "/api/v1/pool" { return Response { body: std.json.encode(pool_view(cfg,hub,now,uptime)) } }
+    if path == "/api/v1/network" { return Response { body: network_view(hub,ns) } }
+    if path == "/api/v1/high-scores" {
+        if !hub.local_ok.load(.Acquire) { return unavailable() }
+        let page = hub.high_scores.with { mut b => b.render() }
+        return Response { body: page }
+    }
+    if path == "/api/v1/blocks" {
+        if !hub.local_ok.load(.Acquire) { return unavailable() }
+        if !before.is_empty() {
+            let query = HistoryQuery { token, ns, range, address: "", offset, kind: .Blocks(before) }
+            if hub.history_queries.try_send(move query).is_err() { return unavailable() }
+            return Response { deferred: true, body: "" }
+        }
+        let data = hub.recent_blocks.with { mut list => list.clone() }
+        if data.is_empty() { return unavailable() }
+        return Response { body: data }
+    }
+    let address = ""
+    if path.starts_with("/api/v1/miners/") {
+        let parts = path.split("/")
+        if parts.len() < 5 || (try payment_script(parts[4],cfg.network)).is_err() {
+            return Response { code: 400, body: "{\"error\":\"Invalid address for this network\"}" }
+        }
+        address = parts[4].clone()
+        if parts.len() == 5 || (parts.len() == 6 && parts[5] == "workers") {
+            let miner = miner_view(hub,address,now,offset)
+            return Response { body: if parts.len() == 5 { std.json.encode(miner) } else { std.json.encode(miner.workers) } }
+        }
+    }
+    let workers = address != "" && path == "/api/v1/miners/$address/history"
+    if workers || path == "/api/v1/hashrate" || (address != "" && path == "/api/v1/miners/$address/hashrate") {
+        if !hub.local_ok.load(.Acquire) || (cfg.server && !hub.pg_ok.load(.Acquire)) { return unavailable() }
+        let kind = if workers { HistoryKind.Workers } else { HistoryKind.Chart }
+        if hub.history_queries.try_send(HistoryQuery { token, address, range, ns, offset, kind }).is_err() { return unavailable() }
+        return Response { deferred: true, body: "" }
+    }
+    Response { code: 404, body: "{\"error\":\"Not found\"}" }
+}
+
+struct HttpClient { io: Socket, started: u64, pending: bool = false, replied: bool = false }
+
+priv fn respond(mut p: HttpClient, cfg: Config, hub: Hub, request: str,
+        now: u64, ns: u64, uptime: u64) needs { Native } {
+    let reply = if (try request_target(request)) is .Ok(uri) {
+        route(cfg, hub, p.io.token, uri, now, ns, uptime)
+    } else { Response { code: 400, body: "{}" } }
+    if reply.deferred { p.pending = true; return }
+    respond_now(mut p,reply)
+}
+
+priv fn respond_now(mut p: HttpClient, reply: Response) {
+    let reason = match reply.code { 200 => "OK", 404 => "Not Found", 503 => "Service Unavailable", _ => "Bad Request" }
+    let headers = "HTTP/1.1 ${reply.code} $reason\r\nContent-Type: ${reply.mime}\r\nContent-Length: ${reply.body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n\r\n"
+    p.io.output.push_str(headers)
+    p.io.output.push_str(reply.body)
+    p.replied = true
+}
+
+fn web_server(cfg: Config, hub: Hub) needs {
+    Native, std.sys.Net, std.sys.Poll, std.sys.Clock
+} fails { std.sys.IoError, Malformed } {
+    let listener = listen_at(cfg.web)?
+    defer std.sys.Net.close_quiet(move listener)
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    let waker = poll.waker(std.sys.WAKE_TOKEN)?
+    hub.web_waker.with { mut w =>
+        let old = std.mem.replace(mut w, Option.Some(move waker))
+        if move old is .Some(handle) { std.sys.Waker.release(move handle) }
+    }
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token { raw: 0 },std.sys.Interest.of(.Readable))?
+    let clients = Map.new<u64,HttpClient>()
+    defer { for p in clients.values_view() { p.io.close(mut poll) } }
+    let events = Vec.new<std.sys.PollEvent>()
+    let scratch = std.bytes.Bytes.new()
+    let token = 0u64
+    let start = std.sys.Clock.now()
+    let sweep = start
+    while Native.stopping() == 0 {
+        let _ = std.sys.Poll.wait(mut poll,mut events,.Some(200000000))?
+        let ns = std.sys.Clock.now()
+        while true {
+            let .Ok(answer) = hub.history_answers.try_recv() else { break }
+            let .Some(client) = clients.remove(answer.token) else { continue }
+            respond_now(mut client,answer.reply)
+            if client.io.flush(mut poll,ns) && client.io.waiting { clients.insert(answer.token,move client) }
+            else { client.io.close(mut poll) }
+        }
+        for e in events {
+            if e.token == std.sys.WAKE_TOKEN { continue }
+            if e.token.raw == 0 {
+                for _ in 0..32 {
+                    let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { break }
+                    token += 1
+                    if clients.len() >= 256 || (try std.sys.Poll.register_fd(mut poll,fd.borrow(),
+                            std.sys.Token { raw: token },std.sys.Interest.of(.Readable))).is_err() {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    clients.insert(token,HttpClient { io: Socket { raw: std.os.into_raw(move fd), token }, started: ns })
+                }
+                continue
+            }
+            let .Some(client) = clients.remove(e.token.raw) else { continue }
+            let keep = !e.error && !e.hangup
+            if keep && e.readable {
+                let previous = client.io.input.len()
+                keep = !client.replied && !client.pending && client.io.read(mut scratch) && client.io.input.len() <= 8192
+                if keep {
+                    let begin = if previous > 3 { previous-3 } else { 0 }
+                    let end = client.io.input.len()
+                    if std.bytes.rfind(client.io.input.view_of()[begin..end],"\r\n\r\n").is_some() {
+                        let request = client.io.input.to_str() ?? ""
+                        respond(mut client, cfg, hub, request,wall_seconds(),ns,(ns-start)/SECOND)
+                    }
+                }
+            }
+            if keep && client.replied { keep = client.io.flush(mut poll,ns) && client.io.waiting }
+            if keep { clients.insert(e.token.raw, move client) }
+            else { client.io.close(mut poll) }
+        }
+        if ns >= sweep {
+            clients.retain { _, p =>
+                if ns-p.started > 10*SECOND { p.io.close(mut poll); return false }
+                true
+            }
+            sweep = ns+SECOND
+        }
+    }
+}

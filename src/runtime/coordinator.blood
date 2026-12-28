@@ -1,0 +1,220 @@
+namespace public_pool
+
+fn publish(cfg: Config, hub: Hub, move next: Template, base: u64, rpc_us: u64, started: u64, source: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let polling = source == "longpoll"
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns.to_u64()/1000
+    let height = next.work.height
+    let prev = next.work.prev
+    let added = hub.archive.with { mut a =>
+        let current = hub.generation.load(.Acquire)
+        // Two lanes race (event-triggered fetch and long poll). Never overwrite
+        // a newer generation with a delayed response for an earlier tip.
+        if current != base {
+            // A periodic same-tip refresh could also have won the race.
+            // Re-fetch immediately when the discarded tip is different.
+            if !a.items.is_empty() && a.items[a.items.len()-1].work.prev != prev {
+                let _ = hub.hints.try_send(TipHint { source: "retry" })
+            }
+            return false
+        }
+        // A long poll opened before an outage or IBD is not a new health check.
+        if polling && !hub.online.load(.Acquire) { return false }
+        if !a.items.is_empty() {
+            let i = a.items.len()-1
+            let old = a.items[i].work
+            let unchanged = old.prev == prev && old.height == height && old.mintime == next.work.mintime && old.reward == next.work.reward &&
+                old.version == next.work.version && old.required_bits == next.work.required_bits && old.bits == next.work.bits &&
+                old.branch == next.work.branch && old.commitment == next.work.commitment &&
+                now - old.published_ns < 30000000000
+            if unchanged {
+                a.items[i].longpoll = next.longpoll.clone()
+                if !polling { hub.online.store(true,.Release) }
+                return false
+            }
+        }
+        assert next.work.generation == current+1
+        a.rpc_us = rpc_us
+        a.source = source.clone()
+        a.build_us = (now-started)/1000
+        a.published_us = wall
+        next.work.published_ns = now
+        // Enqueue the reconstruction recipe before any worker can issue
+        // the corresponding job, including on a fast regtest connection.
+        emit(hub, .TemplateData(template_record(cfg, hub, next.work)))
+        a.append(move next)
+        hub.generation.store(current+1, .Release)
+        if !polling { hub.online.store(true,.Release) }
+        true
+    }
+    if added {
+        for i in 0..hub.lanes.len_linear() { wake(hub.lanes[i]) }
+        std.sys.Stdio.eprintln("Published job ${base+1} height=$height prev=${std.enc.hex_32(reversed(prev))} build_us=${(now-started)/1000} source=$source")
+    }
+}
+
+fn refresh(cfg: Config, hub: Hub, handle: u64, token: str, base: u64, checked_tip: str, source: str) -> bool needs {
+    Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock
+} {
+    let start = std.sys.Clock.now()
+    let data = try { rpc_template(cfg, handle, token)? } catch {
+        RpcFailure { code } => {
+            if token == "" { std.sys.Stdio.eprintln("getblocktemplate failed (transport/HTTP $code)") }
+            return false
+        }
+    }
+    let got = std.sys.Clock.now()
+    let t = try { parse_reply(data, cfg.network, hub.run_id, base+1)? } catch { _ => {
+        std.sys.Stdio.eprintln("Refusing malformed or unsupported block template")
+        return false
+    } }
+    // Recheck only suspicious transitions. Normal ZMQ and longpoll
+    // responses on a new tip do not pay for another network round trip.
+    let prev = t.work.prev
+    let recent_rollback = hub.archive.with { mut archive =>
+        if archive.items.is_empty() || archive.items[archive.items.len()-1].work.prev == prev { return false }
+        for item in archive.items {
+            if item.work.prev == prev { return true }
+        }
+        false
+    }
+    if recent_rollback || (checked_tip != "" && checked_tip != std.enc.hex_32(reversed(prev))) {
+        let confirmed = tip(cfg, handle) ?? ""
+        if confirmed != std.enc.hex_32(reversed(prev)) {
+            let _ = hub.hints.try_send(TipHint { source: "retry" })
+            return false
+        }
+    }
+    let retry = token != "" && token == t.longpoll && got-start < 1000000000
+    publish(cfg, hub, move t, base, if token == "" { (got-start)/1000 } else { 0 }, got, source)
+    !retry
+}
+
+// A periodic independent chain check covers lost ZMQ messages, stalled
+// long polls, restarts, initial synchronization and same-height reorgs.
+fn coordinator(cfg: Config, hub: Hub) needs { Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let handle = Native.http_open(cfg.rpc)
+    defer Native.http_close(handle)
+    let next_check = 0u64
+    let next_refresh = 0u64
+    let last_error = 0u64
+    let hint = TipHint {}
+    while Native.stopping() == 0 {
+        let now = std.sys.Clock.now()
+        if hint.source == "" && hub.hints.try_recv() is .Ok(event) { hint = event }
+        // A winning long poll or a previous event may have just published
+        // this parent. Avoid an extra full GBT per matching IPC or ZMQ hint.
+        if hint.hash != "" {
+            let duplicate = hub.archive.with { mut a =>
+                !a.items.is_empty() && std.enc.hex_32(reversed(a.items[a.items.len()-1].work.prev)) == hint.hash
+            }
+            if duplicate { hint = TipHint {} }
+        }
+        let fetch = false
+        let checked_tip = ""
+        if now >= next_check {
+            let best = try { tip(cfg, handle)? } catch {
+                RpcFailure { code } => {
+                    if code == -1001 { stop_error(hub, "Bitcoin Core network does not match configuration"); return }
+                    if last_error == 0 || now - last_error >= 10000000000 {
+                        std.sys.Stdio.eprintln("Waiting for synchronized Bitcoin Core (HTTP/transport $code, -1002 means IBD)")
+                        last_error = now
+                    }
+                    ""
+                },
+                _ => ""
+            }
+            if best == "" {
+                hub.online.store(false, .Release)
+                hint = TipHint {}
+                sleep_ms(500)
+                continue
+            }
+            let changed = hub.archive.with { mut a =>
+                a.items.is_empty() || std.enc.hex_32(reversed(a.items[a.items.len()-1].work.prev)) != best
+            }
+            checked_tip = best
+            fetch = changed || !hub.online.load(.Acquire)
+            next_check = now + 5000000000
+        }
+        if hint.source != "" || fetch || now >= next_refresh {
+            let base = hub.generation.load(.Acquire)
+            let source = if hint.source != "" { hint.source.clone() } else if fetch { "tip" } else { "periodic" }
+            hint = TipHint {}
+            if refresh(cfg, hub, handle, "", base, checked_tip, source) {
+                next_refresh = now + 30000000000
+            } else {
+                if hub.generation.load(.Acquire) == base { hub.online.store(false, .Release) }
+                next_check = 0
+                sleep_ms(500)
+            }
+        } else {
+            if hub.hints.recv_timeout(250000000) is .Ok(event) { hint = event }
+        }
+    }
+}
+
+fn longpoll(cfg: Config, hub: Hub) needs { Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let handle = Native.http_open(cfg.rpc)
+    defer Native.http_close(handle)
+    while Native.stopping() == 0 {
+        if !hub.online.load(.Acquire) { sleep_ms(50); continue }
+        let base = hub.generation.load(.Acquire)
+        let token = hub.archive.with { mut a =>
+            if a.items.is_empty() { "" } else { a.items[a.items.len()-1].longpoll.clone() }
+        }
+        if token.is_empty() || !refresh(cfg, hub, handle, token, base, "", "longpoll") { sleep_ms(500) }
+    }
+}
+
+fn notifier(cfg: Config, hub: Hub) needs { Native, std.sys.Stdio } {
+    let handle = Native.zmq_open(cfg.zmq)
+    if handle == 0 { stop_error(hub, "ZMQ configured but libzmq or endpoint unavailable"); return }
+    defer Native.zmq_close(handle)
+    let hash = [0u8; 32]
+    while Native.stopping() == 0 {
+        if Native.zmq_wait(handle, mut hash) == 1 {
+            let _ = hub.hints.try_send(TipHint { source: "zmq", hash: std.enc.hex_32(hash) })
+        }
+    }
+}
+
+// Core's Mining interface provides the raw uint256. The hint is never
+// trusted as work. RPC continues to gate sync, network and fee templates.
+fn mining_ipc(cfg: Config, hub: Hub) needs { Native, std.sys.Stdio, std.sys.Clock } {
+    let delay = 250u64
+    let warned = false
+    while Native.stopping() == 0 {
+        let handle = Native.ipc_open(cfg.ipc)
+        if handle != 0 {
+            let first = true
+            let hash = [0u8;32]
+            while Native.stopping() == 0 {
+                let rc = Native.ipc_wait(handle,mut hash)
+                if rc < 0 { break }
+                if rc == 0 { continue }
+                let id = std.enc.hex_32(reversed(hash))
+                if first {
+                    hub.ipc_online.store(true,.Release)
+                    std.sys.Stdio.eprintln("Connected to Bitcoin Core mining IPC tip=$id")
+                    delay = 250
+                    warned = false
+                    first = false
+                } else { let _ = hub.ipc_notifications.fetch_add(1,.Relaxed) }
+                let _ = hub.hints.try_send(TipHint { source: "ipc", hash: id })
+            }
+            hub.ipc_online.store(false,.Release)
+            Native.ipc_close(handle)
+        }
+        if Native.stopping() != 0 { return }
+        if !warned {
+            std.sys.Stdio.eprintln("Mining IPC unavailable. Keeping RPC long polling active and reconnecting.")
+            warned = true
+        }
+        for _ in 0..delay/50 {
+            if Native.stopping() != 0 { return }
+            sleep_ms(50)
+        }
+        delay = std.num.min(delay*2,5000)
+    }
+}

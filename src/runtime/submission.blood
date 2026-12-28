@@ -1,0 +1,153 @@
+namespace public_pool
+
+priv fn submit_once(cfg: Config, handle: u64, block: str) -> str needs { std.sys.Fs, Native } {
+    let reply = try { rpc(cfg, handle, "submitblock", "[\"$block\"]", 5000)? }
+        catch { _ => return "unknown" }
+    submission_status(reply) ?? "unknown"
+}
+
+priv fn check_chain(cfg: Config, handle: u64, hash: str) -> str needs { std.sys.Fs, Native } {
+    let .Some(depth) = confirmations(cfg,handle,hash) else { return "unknown" }
+    if depth > 0 { "accepted" } else { "orphaned" }
+}
+
+priv fn deliver(cfg: Config, handle: u64, hash: str, block: str) -> str needs { std.sys.Fs, Native } {
+    for _ in 0..2 {
+        let result = submit_once(cfg,handle,block)
+        if result != "unknown" && result != "duplicate" && result != "inconclusive" &&
+           result != "duplicate-inconclusive" { return result }
+        let status = check_chain(cfg,handle,hash)
+        if status != "unknown" { return status }
+    }
+    "unknown"
+}
+
+// Storage may be offline for an arbitrary duration. Bound both the byte
+// cost of outstanding recovery copies and the number of status messages.
+// Only the submitter can add bytes. The writer retires them after commit.
+fn queue_block_write(hub: Hub, found: Found, body: str) -> bool {
+    let n = body.len()
+    if n <= RETRY_BYTES && hub.retry_bytes.load(.Acquire) <= RETRY_BYTES-n {
+        if n != 0 { let _ = hub.retry_bytes.fetch_add(n,.Relaxed) }
+        if hub.blocks.try_send(BlockUpdate { found: found.clone(), pending: body.clone() }).is_ok() { return true }
+        if n != 0 { let _ = hub.retry_bytes.fetch_sub(n,.Release) }
+    }
+    let _ = hub.missed_block_writes.fetch_add(1,.Relaxed)
+    false
+}
+
+// Only this task handles brand-new solutions. It never waits for SQLite,
+// PostgreSQL, statistics or reconciliation. Queue a local recovery copy
+// before sending the RPC and retire that copy only on a definite result.
+fn submitter(cfg: Config, hub: Hub) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native } {
+    let handle = Native.http_open(cfg.rpc)
+    defer Native.http_close(handle)
+    defer hub.submit_done.store(true, .Release)
+    while true {
+        let finished = Native.stopping() != 0 && hub.workers_done.load(.Acquire) == cfg.workers
+        let item = if finished { hub.candidates.try_recv().ok() } else { hub.candidates.recv_timeout(100000000).ok() }
+        let .Some(c) = move item else {
+            if finished { break }
+            continue
+        }
+        let block = hub.archive.with { mut a =>
+            let body = a.serialize(c.payload,c.block_header,c.coinbase)
+            a.unpin(c.payload)
+            body
+        }
+        let found = Found { hash: c.hash, height: c.height, address: c.address, worker: c.worker,
+            reward: c.reward, at: wall_seconds(), status: "submitting" }
+        let queued = false
+        if block != "" {
+            queued = queue_block_write(hub,found,block)
+            found.status = deliver(cfg, handle, found.hash, block)
+        } else {
+            dispatch_error(hub)
+            found.status = "missing-template"
+        }
+        if found.status == "accepted" { let _ = hub.hints.try_send(TipHint { source: "submission", hash: found.hash.clone() }) }
+        std.sys.Stdio.eprintln("Block ${found.height} ${found.hash} result=${found.status}")
+        if !queue_block_write(hub,found,"") || !queued {
+            std.sys.Stdio.eprintln("WARNING recovery data incomplete for block ${found.hash}")
+        }
+    }
+}
+
+priv fn reconcile(cfg: Config, hub: Hub, db: u64, handle: u64, height: u64, now: u64) needs {
+    Native, std.sys.Fs, std.sys.Stdio
+} fails { DbError } {
+    let floor = std.num.max(height,144)-144
+    let json = scalar(db,"SELECT json_group_array(json(data)) FROM blocks
+        WHERE json_extract(data,'$.status')='unknown'
+           OR (json_extract(data,'$.status')='submitting' AND ts+30<$now)
+           OR (json_extract(data,'$.height')>=$floor AND json_extract(data,'$.status') IN ('accepted','orphaned'))",.None)?
+    let .Ok(rows) = try std.json.decode<Vec<Found>>(json) else { fail DbError {} }
+    for row in rows {
+        if Native.stopping() != 0 || !hub.online.load(.Acquire) { return }
+        if !valid_found(row) { continue }
+        let status = check_chain(cfg, handle, row.hash)
+        if status == "unknown" && (row.status == "unknown" || row.status == "submitting") {
+            let block = scalar(db,"SELECT body FROM pending_blocks WHERE hash=?1",.Some(row.hash.clone()))?
+            if block.len() >= 162 && block.len() <= 8001024 && block.len()%2 == 0 &&
+                !std.bytes.ByteSet.of("0123456789abcdef").find_first_not(block,0).is_some() {
+                let hdr = [0u8;80]
+                let .Ok(80) = try std.enc.hex_decode(block[0..160],mut hdr) else { continue }
+                if std.enc.hex_32(reversed(hash256(hdr))) != row.hash { continue }
+                status = deliver(cfg, handle, row.hash, block)
+            }
+        }
+        if status != "unknown" && status != row.status {
+            std.sys.Stdio.eprintln("Reconciled ${row.hash} from ${row.status} to $status")
+            if status == "accepted" { let _ = hub.hints.try_send(TipHint { source: "recovery", hash: row.hash.clone() }) }
+            let updated = row.clone()
+            updated.status = status
+            if !queue_block_write(hub,updated,"") {
+                std.sys.Stdio.eprintln("WARNING status update not saved for block ${updated.hash}")
+            }
+        }
+    }
+}
+
+// A separate handle prevents a delayed retry from blocking a fresh solution.
+fn recovery(cfg: Config, hub: Hub) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Native } {
+    defer hub.recovery_done.store(true,.Release)
+    let handle = Native.http_open(cfg.rpc)
+    defer Native.http_close(handle)
+    let db = 0u64
+    defer Native.db_close(db)
+    let generation = 0u64
+    let next = 0u64
+    while Native.stopping() == 0 {
+        let now = std.sys.Clock.now()
+        if hub.local_ok.load(.Acquire) && hub.online.load(.Acquire) &&
+                (now >= next || hub.generation.load(.Acquire) != generation) {
+            if db == 0 { db = Native.db_open(cfg.database,0) }
+            if db != 0 {
+                if latest(hub) is .Some(w) {
+                    if (try reconcile(cfg,hub,db,handle,w.height,wall_seconds())).is_err() {
+                        Native.db_close(db)
+                        db = 0
+                    }
+                    generation = w.generation
+                }
+            }
+            next = now+15*SECOND
+        }
+        sleep_ms(250)
+    }
+}
+
+test "retry copy limits leave room for status updates and never mark a dispatch error" {
+    provide { std.sys.Host } {
+        let hub = create_hub(1,9)
+        defer close_hub(move hub)
+        let record = Found { hash: "", height: 1, address: "", worker: "", reward: 1, at: 1, status: "submitting" }
+        hub.retry_bytes.store(RETRY_BYTES-4,.Relaxed)
+        assert queue_block_write(hub,record,"abcd")
+        assert !queue_block_write(hub,record,"ef")
+        assert hub.retry_bytes.load(.Relaxed) == RETRY_BYTES
+        assert queue_block_write(hub,record,"")
+        assert hub.blocks.len() == 2 && hub.missed_block_writes.load(.Relaxed) == 1
+        assert hub.dispatch_errors.load(.Relaxed) == 0
+    }
+}

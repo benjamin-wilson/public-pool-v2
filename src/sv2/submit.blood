@@ -1,0 +1,92 @@
+namespace public_pool
+
+struct Sv2Submission {
+    job: u32
+    nonce: u32
+    time: u32
+    version: u32
+    extra: [u8;8] = [0u8;8]
+}
+
+fn sv2_submission(mut b: Sv2Body, extended: bool) -> Sv2Submission fails { Malformed } {
+    let id = b.word()?
+    let nonce = b.word()?
+    let time = b.word()?
+    let version = b.word()?
+    let extra = [0u8;8]
+    if extended {
+        if b.byte()? != 8 { fail Malformed { at: b.pos } }
+        for i in 0..8 { extra[i] = b.byte()? }
+    }
+    b.done()?
+    Sv2Submission { job: id, nonce, time, version, extra }
+}
+
+fn Sv2Peer.submit(mut p: Sv2Peer, mut b: Sv2Body, extended: bool, cfg: Config, hub: Hub, book: Book,
+        mut stats: Sv2Counts, now: u64, wall_us: u64) -> bool needs { Native } fails { Malformed } {
+    let id = b.word()?
+    let seq = b.word()?
+    let .Some(index) = p.channels.index_of_opt(id) else {
+        stats.channel_errors += 1
+        return p.link.problem(0x1d,id,seq,"invalid-channel-id")
+    }
+    let submission = try sv2_submission(mut b,extended)
+    let verdict = Verdict.Invalid
+    let issue = ShareIssue.Parameters
+    let summary = 0u64
+    p.channels.with_value_mut(index) { mut c =>
+        if c.extended == extended {
+            if submission is .Ok(proof) {
+                if c.lookup(proof.job) is .Some(job) {
+                    verdict = c.session.verify(job,proof.extra,proof.time,proof.nonce,.Full(proof.version),
+                        proof.job < c.active_from,hub,cfg,book,now,wall_us,mut issue)
+                    // Derive the wire summary only after candidate dispatch.
+                    if verdict is .Accepted { summary = sv2_work_sum(job.units) }
+                } else { verdict = .UnknownJob }
+            } else if extended { issue = .Extranonce }
+        }
+        if !(verdict is .Accepted) {
+            let stale = verdict is .UnknownJob || verdict is .ExpiredJob || verdict is .Stale
+            if stale { stats.stale += 1 }
+            emit(hub,.Rejected { session: c.session.session_id.clone(), stale })
+        }
+    }
+    if verdict is .Accepted {
+        stats.accepted += 1
+        let ack = std.bytes.Bytes.new()
+        ack.push_u32_le(id)
+        ack.push_u32_le(seq)
+        ack.push_u32_le(1)
+        ack.push_u64_le(summary)
+        return p.link.send(0x1c,true,ack)
+    }
+    stats.rejected += 1
+    let code = match verdict {
+        .UnknownJob => { stats.rejections.unknown_job += 1; "invalid-job-id" },
+        .ExpiredJob => { stats.rejections.expired_job += 1; "stale-share" },
+        .Stale => { stats.rejections.stale_tip += 1; "stale-share" },
+        .Duplicate => { stats.rejections.duplicate += 1; "duplicate-share" },
+        .Low => { stats.rejections.low_difficulty += 1; "difficulty-too-low" },
+        _ => {
+            stats.rejections.invalid += 1
+            stats.invalid_shares.record(issue)
+            if issue is .Version { "version-rolling-not-allowed" }
+            else if issue is .Extranonce { "bad-extranonce-size" }
+            else { "invalid-share" }
+        }
+    }
+    p.link.problem(0x1d,id,seq,code)
+}
+
+test "SV2 extended submit length is exact and standard has no extranonce" {
+    let s = Sv2Body { bytes: Vec.filled<u8>(16,0) }
+    assert sv2_submission(mut s,false)?.extra == [0u8;8]
+    for size in 0..35 {
+        let payload = Vec.filled<u8>(17+size,0)
+        payload[16] = size.to_u8()
+        let b = Sv2Body { bytes: payload }
+        assert (try sv2_submission(mut b,true)).is_ok() == (size == 8)
+        b.pos = 0
+        assert (try sv2_submission(mut b,false)).is_err()
+    }
+}

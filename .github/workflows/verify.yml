@@ -1,0 +1,168 @@
+name: Verify native and container builds
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Test ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: linux-x86_64}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64}
+          - {runner: macos-15, target: macos-arm64}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 cmake g++ libssl-dev libcurl4-openssl-dev libzmq5 libpq5
+          echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+      - name: Apple development tools
+        if: runner.os == 'macOS'
+        run: |
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/bin/clang" >> "$GITHUB_ENV"
+      - name: Install pinned compiler and private test node
+        run: |
+          make bootstrap
+          echo "$PWD/.tools/bitcoin-32.1/bin" >> "$GITHUB_PATH"
+      - name: Check, compile and test
+        run: make test build integration
+      - name: Check a quiet Bitcoin Core node beyond the old poll timeout
+        if: matrix.target == 'linux-x86_64'
+        run: python3 tests/idle.py
+      - name: TimescaleDB outage and replay in a disposable database
+        if: matrix.target == 'linux-x86_64'
+        run: |
+          sudo apt-get install -y python3-psycopg2
+          /usr/bin/python3 tests/server.py --docker
+      - name: Live dashboard in Chrome
+        if: matrix.target == 'linux-x86_64'
+        run: |
+          npm install --prefix .tools --ignore-scripts --no-audit --no-fund playwright-core@1.62.1
+          make dashboard-test
+      - name: Verify archive in a temporary directory
+        run: |
+          python3 scripts/package.py
+          python3 tests/archive.py build/releases/*-${{ matrix.target }}.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: build/releases/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  windows-package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake perl
+          python3 scripts/bootstrap.py blood
+          .tools/bin/blood pkg fetch
+          make windows
+          python3 scripts/package.py --target windows-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-windows-x86_64
+          path: build/releases/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  windows-test:
+    needs: windows-package
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive-windows-x86_64
+          path: build/releases
+      - name: Windows regtest with the unpacked executable
+        shell: pwsh
+        run: |
+          python scripts/bootstrap.py core
+          $env:Path = "$PWD\.tools\bitcoin-32.1\bin;$env:Path"
+          $archive = (Get-ChildItem build/releases/*.zip).FullName
+          python tests/archive.py $archive
+
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify standalone and TimescaleDB with disconnected Core
+        run: |
+          node --test tests/pages.mjs
+          python3 scripts/bootstrap.py core
+          docker build -t public-pool:local .
+          export PATH="$PWD/.tools/bitcoin-32.1/bin:$PATH"
+          python3 tests/distribution.py --image public-pool:local --platform linux/amd64
+          python3 tests/compose.py
+          python3 tests/compose_protocols.py --image public-pool:local
+
+  multiarch:
+    needs: compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - run: make image-package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-oci
+          path: build/releases/*-oci.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  checksums:
+    runs-on: ubuntu-24.04
+    needs: [native, windows-test, multiarch]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          path: build/releases
+          merge-multiple: true
+      - run: |
+          python3 scripts/package.py --checksums-only
+          cd build/releases
+          test "$(wc -l < SHA256SUMS)" -eq 5
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SHA256SUMS
+          path: build/releases/SHA256SUMS
+          if-no-files-found: error

@@ -1,0 +1,220 @@
+namespace public_pool
+
+struct Reader {
+    local: u64 = 0
+    pg: u64 = 0
+    cached: str = ""
+    cached_range: str = ""
+    cached_at: u64 = 0
+}
+
+fn Reader.close(r: Reader) needs { Native } {
+    Native.db_close(r.local)
+    Native.db_close(r.pg)
+}
+
+fn Reader.open(mut r: Reader, cfg: Config, server: bool) -> u64 needs { Native } fails { DbError } {
+    if server {
+        if r.pg == 0 {
+            r.pg = Native.db_open(cfg.postgres, 2)
+            if r.pg == 0 { fail DbError {} }
+            execute(r.pg,"SET statement_timeout='3s'; SET default_transaction_read_only=on; SET TIME ZONE 'UTC'")?
+        }
+        r.pg
+    } else {
+        if r.local == 0 { r.local = Native.db_open(cfg.database, 0) }
+        if r.local == 0 { fail DbError {} }
+        r.local
+    }
+}
+
+priv fn chart_interval(range: str) -> (str,u64,u64) {
+    match range {
+        "1h" => ("pp_1m",60u64,3600u64),
+        "7d" => ("pp_1h",3600u64,604800u64),
+        "30d" => ("pp_1h",3600u64,2592000u64),
+        "1y" => ("pp_1d",86400u64,31536000u64),
+        _ => ("pp_10m",600u64,86400u64)
+    }
+}
+
+// A range includes the partial bucket in progress, even exactly at a
+// boundary. History tables and the chart must use the same set of buckets.
+priv fn first_bucket(now: u64, span: u64, duration: u64) -> u64 {
+    let end = (now/span+1)*span
+    if end < duration { 0 } else { end-duration }
+}
+
+// Both inputs are server-selected constants from chart_interval.
+priv fn combined_history(table: str, span: u64) -> str {
+    "(SELECT bucket,address_id,worker_id,credits,shares,best FROM $table
+      UNION ALL SELECT bucket,address_id,worker_id,credits,shares,best
+          FROM pp_wide_history WHERE span=$span) AS intervals"
+}
+
+priv fn check_points(rows: str, since: u64, duration: u64, span: u64) fails { std.json.Bad, Malformed } {
+    let stream = std.json.Cursor.new(rows)
+    let points = document(mut stream)?
+    let count = 0u64
+    while true {
+        let .Some(p) = points.next_elem()? else { break }
+        count += 1
+        let .Some(at) = p.next_elem()? else { fail Malformed { at: 0 } }
+        let .Some(estimate) = p.next_elem()? else { fail Malformed { at: 0 } }
+        let .Some(shares) = p.next_elem()? else { fail Malformed { at: 0 } }
+        let time = at.as_u64()?
+        let rate = estimate.as_f64()?
+        let _ = shares.as_u64()?
+        if count > duration/span || time < since || time >= since+duration ||
+           !rate.is_finite() || rate < 0.0 || p.next_elem()?.is_some() { fail Malformed { at: 0 } }
+    }
+}
+
+priv fn series_query(cfg: Config, db: u64, address: str, range: str, now: u64) -> str needs { Native }
+    fails { DbError } {
+    let (table,span,duration) = chart_interval(range)
+    let param: Option<str> = if address == "" { Option.None } else { Option.Some(address.clone()) }
+    let since = first_bucket(now,span,duration)
+    let rows = ""
+    let best = "0"
+    if cfg.server {
+        let filter = if address == "" { "" } else { r#" AND address_id=(SELECT id FROM pp_addresses WHERE address=$1)"# }
+        let points = "SELECT extract(epoch FROM bucket)::bigint AS t, sum(credits)*4294.967296/$span AS h,
+            sum(shares) AS n FROM ${combined_history(table,span)} WHERE bucket>=to_timestamp($since)
+            AND bucket<to_timestamp(${since+duration}) $filter"
+        if address == "" {
+            // A 30-day query should read at most 720 aggregate rows, even
+            // at 50k addresses. Only older deployments need a legacy prefix.
+            let cutoff = bounded_uint(scalar(db,"SELECT pool_since FROM pp_deployment",.None)?,4294967296) ?? std.u64.MAX
+            if cutoff == std.u64.MAX { fail DbError {} }
+            let prefix = if cutoff <= since { "" } else {
+                "$points AND bucket<to_timestamp($cutoff) GROUP BY bucket UNION ALL "
+            }
+            points = "${prefix}SELECT extract(epoch FROM bucket)::bigint AS t,
+                credits*4294.967296/$span AS h,shares AS n FROM pp_pool_history
+                WHERE span=$span AND bucket>=to_timestamp(${std.num.max(since,cutoff)})
+                    AND bucket<to_timestamp(${since+duration})"
+        } else {
+            points.push(" GROUP BY bucket")
+        }
+        let sql = "SELECT COALESCE(json_agg(json_build_array(t,h,n) ORDER BY t)::text,'[]') FROM ($points) x"
+        rows = scalar(db, sql, param)?
+        best = scalar(db,"SELECT COALESCE(MAX(best),0) FROM pp_records r JOIN pp_workers w ON w.id=r.worker_id WHERE true $filter", param)?
+    } else {
+        let filter = if address == "" { "" } else { " AND address=?1" }
+        rows = scalar(db,"SELECT json_group_array(json_array(bucket,h,n)) FROM (
+            SELECT bucket,total(CAST(credits AS REAL))*4294.967296/$span h,sum(shares) n FROM history
+            WHERE span=$span AND bucket>=$since AND bucket<${since+duration} $filter GROUP BY bucket ORDER BY bucket)", param)?
+        best = scalar(db,"SELECT COALESCE(MAX(best),0) FROM records WHERE 1 $filter",param)?
+    }
+    // A local database can be damaged or edited independently. Validate
+    // scalars before they become part of an HTTP response.
+    let .Ok(value) = try std.json.decode<f64>(best) else { fail DbError {} }
+    if !value.is_finite() || value < 0.0 || value > 1.0e90 { fail DbError {} }
+    try { check_points(rows,since,duration,span)? } catch { _ => fail DbError {} }
+    "{\"span\":$span,\"duration\":$duration,\"start\":$since,\"points\":$rows,\"best\":$value}"
+}
+
+@derive(std.Json)
+struct WorkerTotal {
+    worker: str
+    accepted: u64
+    credited_micro: str
+    best: f64
+    last_bucket: u64
+}
+
+// Summarize retained work even after a disconnect or restart. Keep address
+// lookup bound and the response bounded. Only selected bucket views can
+// contribute to this result. It never reads or requires raw shares.
+priv fn worker_query(cfg: Config, db: u64, address: str, range: str, offset: u64, now: u64)
+        -> str needs { Native } fails { DbError } {
+    let (table,span,duration) = chart_interval(range)
+    let since = first_bucket(now,span,duration)
+    let sql = if cfg.server {
+        "SELECT COALESCE(json_agg(x ORDER BY worker COLLATE \"C\")::text,'[]') FROM (
+            SELECT w.name AS worker,t.accepted,t.credited_micro,t.best,t.last_bucket
+            FROM (
+                SELECT worker_id,sum(shares) AS accepted,sum(credits)::text AS credited_micro,
+                       max(best) AS best,extract(epoch FROM max(bucket))::bigint AS last_bucket
+                FROM ${combined_history(table,span)} WHERE bucket>=to_timestamp($since) AND bucket<to_timestamp(${since+duration})
+                  AND address_id=(SELECT id FROM pp_addresses WHERE address=$$1)
+                GROUP BY worker_id
+            ) t JOIN pp_workers w ON w.id=t.worker_id
+            ORDER BY w.name COLLATE \"C\" LIMIT 51 OFFSET $offset
+        ) x"
+    } else {
+        // Cast only after the exact integer aggregate, including wide buckets.
+        "SELECT json_group_array(json_object(
+            'worker',worker,'accepted',accepted,'best',best,'last_bucket',last_bucket,
+            'credited_micro',credited_micro))
+        FROM (
+            SELECT worker,sum(shares) accepted,max(best) best,max(bucket) last_bucket,
+                CAST(pp_sum(credits) AS TEXT) credited_micro
+            FROM history WHERE span=$span AND bucket>=$since AND bucket<${since+duration} AND address=?1
+            GROUP BY worker ORDER BY worker LIMIT 51 OFFSET $offset
+        )"
+    }
+    let data = scalar(db,sql,.Some(address.clone()))?
+    let .Ok(rows) = try std.json.decode<Vec<WorkerTotal>>(data) else { fail DbError {} }
+    for row in rows {
+        if !plain_text(row.worker,64) || row.credited_micro.len() > 96 || row.credited_micro.is_empty() ||
+            !row.best.is_finite() || row.best < 0.0 || row.best > 1.0e90 ||
+            std.bytes.ByteSet.of("0123456789").find_first_not(row.credited_micro,0).is_some() { fail DbError {} }
+    }
+    let more = rows.len()>50
+    if more { let _ = try rows.pop() }
+    "{\"span\":$span,\"duration\":$duration,\"start\":$since,\"offset\":$offset,\"more\":$more,\"workers\":${std.json.encode(rows)}}"
+}
+
+fn Reader.history(mut r: Reader, cfg: Config, query: HistoryQuery, now: u64) -> str needs {
+    Native
+} fails { DbError } {
+    errdefer { r.close(); r = Reader {} }
+    if query.kind is .Blocks(hash) {
+        let db = r.open(cfg,false)?
+        let data = scalar(db,"SELECT json_group_array(json(data)) FROM (
+            SELECT data FROM blocks
+            WHERE (ts,rowid)<(SELECT ts,rowid FROM blocks WHERE hash=?1)
+            ORDER BY ts DESC,rowid DESC LIMIT 100)",.Some(hash.clone()))?
+        return block_page(data)?
+    }
+    let address = query.address
+    let range = query.range
+    if address == "" && r.cached_range == range && r.cached_at+10 > now { return r.cached.clone() }
+    let db = r.open(cfg,cfg.server)?
+    if query.kind is .Workers {
+        return worker_query(cfg,db,address,range,query.offset,now)?
+    }
+    let result = series_query(cfg,db,address,range,now)?
+    if address == "" {
+        r.cached = result.clone()
+        r.cached_at = now
+        r.cached_range = range.clone()
+    }
+    result
+}
+
+enum HistoryKind { Chart, Workers, Blocks(str) }
+struct HistoryQuery { token: u64, address: str, range: str, ns: u64, offset: u64, kind: HistoryKind }
+struct HistoryAnswer { token: u64, reply: Response }
+
+// A slow aggregate query must not hold up readiness, live views or socket
+// acceptance. Enforce an age limit before spending more time on a query.
+fn history_service(cfg: Config, hub: Hub) needs { Native, std.sys.Clock } {
+    let reader = Reader {}
+    defer reader.close()
+    while Native.stopping() == 0 {
+        let .Ok(q) = hub.history_queries.recv_timeout(100000000) else { continue }
+        let reply = unavailable()
+        if std.sys.Clock.now()-q.ns < 5*SECOND {
+            if (try reader.history(cfg,q,wall_seconds())) is .Ok(data) {
+                reply = Response { body: data }
+            }
+        }
+        let _ = hub.history_answers.try_send(HistoryAnswer { token: q.token, reply })
+        hub.web_waker.with { mut w =>
+            if w is .Some(v) { v.wake() }
+        }
+    }
+}

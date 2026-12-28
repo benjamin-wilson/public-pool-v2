@@ -1,0 +1,161 @@
+namespace public_pool
+
+@derive(Copy)
+enum Verdict { Accepted, Duplicate, UnknownJob, ExpiredJob, Stale, Low, Invalid }
+
+@derive(Copy)
+enum SubmittedVersion { Base, Rolled(u32), Full(u32) }
+
+// Every generation has a distinct coinbase. Different difficulty revisions
+// of that generation can still yield exactly the same header. Prune on a
+// submit, outside the latency-sensitive job broadcast.
+priv fn Session.remember(mut s: Session, hash: str, generation: u64, candidate: bool) -> Verdict {
+    let earliest = s.issued[0].generation
+    if earliest > s.seen_floor {
+        s.seen.retain { _, g => g >= earliest }
+        s.seen_floor = earliest
+    }
+    if s.seen.contains(hash) { return .Duplicate }
+    if s.seen.len() >= 4096 && !candidate { return .Invalid }
+    s.seen.insert(hash.clone(), generation)
+    .Accepted
+}
+
+priv fn find_job(s: Session, id: str) -> Option<Issued> {
+    for i in 0..s.issued.len() {
+        let job = s.issued[s.issued.len()-1-i]
+        if job_name(job.generation, job.revision) == id { return .Some(job.clone()) }
+    }
+    .None
+}
+
+fn Session.validate(mut s: Session, p: std.json.Cursor, hub: Hub, cfg: Config, book: Book,
+    now: u64, wall_us: u64, mut issue: ShareIssue) -> Verdict needs { Native } fails { std.json.Bad, Malformed } {
+    let fields = p
+    let .Some(login) = fields.next_elem()? else { return .Invalid }
+    issue = .Login
+    if login.as_str()? != s.login { return .Invalid }
+    issue = .Parameters
+    let .Some(key) = fields.next_elem()? else { return .Invalid }
+    issue = .JobId
+    let id = key.as_str()?
+    if !ascii_name(id,41) { return .Invalid }
+    issue = .Parameters
+    let .Some(extra) = fields.next_elem()? else { return .Invalid }
+    let .Some(timestamp) = fields.next_elem()? else { return .Invalid }
+    let .Some(word) = fields.next_elem()? else { return .Invalid }
+    let rolled = fields.next_elem()?
+    if rolled.is_some() && fields.next_elem()?.is_some() { return .Invalid }
+    issue = .Extranonce
+    let nonce2 = extra.as_str()?
+    let extra2 = [0u8; 8]
+    if nonce2.len() != 16 || std.enc.hex_decode(nonce2, mut extra2)? != 8 { return .Invalid }
+    issue = .Ntime
+    let time = parse_word(timestamp.as_str()?)?
+    issue = .Nonce
+    let nonce = parse_word(word.as_str()?)?
+    let .Some(job) = find_job(s, id) else { return .UnknownJob }
+    issue = .Version
+    let version = if rolled is .Some(v) { SubmittedVersion.Rolled(parse_word(v.as_str()?)?) }
+        else { SubmittedVersion.Base }
+    s.verify(job,extra2,time,nonce,version,false,hub,cfg,book,now,wall_us,mut issue)
+}
+
+// Both Stratum protocols feed native fields into the same immutable work,
+// network-target check, candidate queue and exact accounting path.
+fn Session.verify(mut s: Session, job: Issued, extra2: [u8;8], time: u32, nonce: u32,
+        version_field: SubmittedVersion, invalidated: bool, hub: Hub, cfg: Config, book: Book,
+        now: u64, wall_us: u64, mut issue: ShareIssue) -> Verdict needs { Native } {
+    if now < job.time || now - job.time > JOB_TTL || book.works.is_empty() { return .ExpiredJob }
+    let current = book.works.len()-1
+    let index = current
+    while index > 0 && book.works[index].generation > job.generation { index -= 1 }
+    let w = book.works[index]
+    if w.generation != job.generation { return .ExpiredJob }
+    issue = .Ntime
+    if time < w.mintime || time < job.ntime_start || time.to_u64() > wall_us/1000000 + 7200 { return .Invalid }
+    let version = w.version
+    issue = .Version
+    if version_field is .Rolled(supplied) {
+        // Legacy non-rolling miners may send an explicit zero sixth word.
+        // The issued job is authoritative, including after a later mask change.
+        if (supplied & (job.mask ^ 0xffffffff)) != 0 { return .Invalid }
+        version = (w.version & (job.mask ^ 0xffffffff)) | supplied
+    } else if version_field is .Full(full) {
+        if ((full ^ w.version) & (job.mask ^ 0xffffffff)) != 0 { return .Invalid }
+        version = full
+    }
+    issue = .Internal
+    let proof = Proof { extra1: s.extra1, extra2, time, nonce, version }
+    let suffix = coinbase_suffix(w, s.payout.script, cfg.fee)
+    let hdr = header(w, suffix, proof)
+    let digest = hash256(hdr)
+    let candidate = meets(digest, w.target)
+    let stale = invalidated || w.prev != book.works[current].prev
+    let hash = ""
+    // Only the 256-bit network target decides submission. Even an unusable
+    // accounting difficulty must not prevent dispatch of a network solution.
+    if candidate {
+        hash = std.enc.hex_32(reversed(digest))
+        if s.seen.contains(hash) { return .Duplicate }
+        let reserved = hub.archive.with { mut a => a.pin(w.payload) }
+        if !reserved { dispatch_error(hub); return .Invalid }
+        let block = Candidate { payload: w.payload, hash: hash.clone(),
+            address: s.address.clone(), worker: s.worker.clone(), height: w.height,
+            reward: w.reward, block_header: hdr, coinbase: build_coinbase(w, suffix, proof, true) }
+        // A full submission queue applies backpressure. Never discard a
+        // network solution merely because a nonblocking send would fail.
+        if hub.candidates.send(move block).is_err() {
+            hub.archive.with { mut a => a.unpin(w.payload) }
+            dispatch_error(hub)
+            return .Invalid
+        }
+        let _ = s.remember(hash,job.generation,true)
+    }
+    if stale { return .Stale }
+    let .Ok(threshold) = try assigned_target(job.units) else {
+        // Never turn a dispatched network solution into a miner rejection
+        // or fabricate an assignment if accounting metadata is corrupt.
+        if !candidate { return .Invalid }
+        let _ = hub.missed_shares.fetch_add(1,.Relaxed)
+        let _ = hub.missed.fetch_add(1,.Relaxed)
+        return .Accepted
+    }
+    let at_difficulty = meets(digest,threshold)
+    if !candidate {
+        if !at_difficulty { return .Low }
+        hash = std.enc.hex_32(reversed(digest))
+        issue = .HistoryLimit
+        let check = s.remember(hash,job.generation,false)
+        if !(check is .Accepted) { return check }
+    }
+    // A miner may also submit network solutions below its requested share
+    // difficulty. Count the block, but never assign it work it did not do.
+    // Late work keeps its original credit. Only count submissions at
+    // the current assignment in the next difficulty estimate.
+    if at_difficulty && job.units == s.units { s.submits += 1 }
+    let id = job_name(job.generation,job.revision)
+    emit(hub, .Accepted(Share {
+        miner: s.miner(), at_us: wall_us, job: id, template_id: "${hub.run_id}-${w.generation}",
+        assigned: std.json.Number { text: job.units.clone() },
+        credited: std.json.Number { text: if at_difficulty { job.units.clone() } else { "0" } },
+        actual: difficulty(digest), hash, nonce: hex32(nonce),
+        extra2: std.enc.hex_str(extra2), version: hex32(version), ntime: hex32(time), candidate
+    }))
+    .Accepted
+}
+
+test "duplicate tracking follows issued jobs across a simulated month" {
+    let s = new_session(Config {}, 42, 7, false)
+    for generation in 1..86401 {
+        let now = generation * 30 * SECOND
+        s.record(generation,now)
+        assert s.remember("$generation",generation,false) is .Accepted
+        s.record(generation,now+1)
+        assert s.remember("$generation",generation,true) is .Duplicate
+        if generation > 10 {
+            assert s.remember("${generation-10}",generation-10,false) is .Duplicate
+        }
+        assert s.seen.len() <= 11
+    }
+}

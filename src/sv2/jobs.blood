@@ -1,0 +1,116 @@
+namespace public_pool
+
+// One payout and one globally allocated four-byte extranonce per channel.
+// Standard miners get a precomputed root. Extended miners control the other
+// eight bytes of the same coinbase recipe used by V1 and offline replay.
+struct Sv2Channel {
+    id: u32
+    extended: bool
+    session: Session
+    floor: str
+    next_id: u64 = 1
+    active_from: u32 = 0
+    active_time: u32 = 0
+    active_bits: u32 = 0
+}
+
+fn Sv2Channel.open_reply(c: Sv2Channel, mut link: Sv2Link, request: u32) -> bool needs { Native } {
+    let .Ok(target) = try assigned_target(c.session.units) else { return false }
+    let msg = std.bytes.Bytes.new()
+    msg.push_u32_le(request)
+    msg.push_u32_le(c.id)
+    msg.push_bytes(target)
+    if c.extended { msg.push_u16_le(8) }
+    msg.push_byte(if c.extended { 4 } else { 12 })
+    msg.push_u32_be(c.session.extra1)
+    if !c.extended { msg.push_u64_le(0) }
+    // Each payout has its own single-member group. Never fan out one
+    // miner's transaction across a different miner's channel.
+    msg.push_u32_le(c.id | 0x80000000)
+    link.send(if c.extended { 0x14 } else { 0x11 },false,msg)
+}
+
+fn Sv2Channel.job(mut c: Sv2Channel, mut link: Sv2Link, book: Book, cfg: Config,
+        rolling: bool, tip: bool, now: u64) -> bool needs { Native } {
+    if book.works.is_empty() || c.next_id > 0xffffffff { return false }
+    let w = book.works[book.works.len()-1]
+    let activate = tip || c.next_id == 1 || c.active_bits != w.bits
+    let id = c.next_id.to_u32()
+    c.next_id += 1
+    let timestamp = std.num.max(w.timestamp,w.mintime)
+    if activate {
+        // SetNewPrevHash invalidates all older jobs, even if a reorg
+        // returned to a parent that this channel has already seen.
+        c.active_from = id
+        c.active_time = timestamp
+        c.active_bits = w.bits
+    } else { timestamp = std.num.max(timestamp,c.active_time) }
+    c.session.mask = if rolling { SV2_ROLL_MASK } else { 0 }
+    c.session.record_at(w.generation,now,timestamp)
+    let msg = std.bytes.Bytes.with_capacity(if c.extended { 768 } else { 49 })
+    msg.push_u32_le(c.id)
+    msg.push_u32_le(id)
+    // An empty OPTION[U32] is a future job, activated only by the
+    // following SetNewPrevHash. Same-parent replacements activate directly.
+    msg.push_byte(if activate { 0 } else { 1 })
+    if !activate { msg.push_u32_le(timestamp) }
+    msg.push_u32_le(w.version)
+    let suffix = coinbase_suffix(w,c.session.payout.script,cfg.fee)
+    if c.extended {
+        if w.branch.len()>255 || w.coinbase1.len()>65535 || suffix.len()>65535 { return false }
+        msg.push_byte(if rolling { 1 } else { 0 })
+        msg.push_byte(w.branch.len().to_u8())
+        for hash in w.branch { msg.push_bytes(hash) }
+        msg.push_u16_le(w.coinbase1.len().to_u16())
+        msg.push_bytes(w.coinbase1)
+        msg.push_u16_le(suffix.len().to_u16())
+        msg.push_bytes(suffix)
+    } else {
+        let proof = Proof { extra1: c.session.extra1, extra2: [0u8;8], time: timestamp, nonce: 0, version: w.version }
+        msg.push_bytes(coinbase_root(w,suffix,proof))
+    }
+    if !link.send(if c.extended { 0x1f } else { 0x15 },true,msg) { return false }
+    if !activate { return true }
+    msg.clear()
+    msg.push_u32_le(c.id)
+    msg.push_u32_le(id)
+    msg.push_bytes(w.prev)
+    msg.push_u32_le(timestamp)
+    msg.push_u32_le(w.bits)
+    link.send(0x20,true,msg)
+}
+
+fn Sv2Channel.retarget(mut c: Sv2Channel, mut link: Sv2Link, book: Book, cfg: Config, hub: Hub,
+        now: u64, rolling: bool, previous: str) -> bool needs { Native } {
+    if less_micro(c.session.units,c.floor) { c.session.units = c.floor.clone() }
+    if c.session.units == previous { return true }
+    let .Ok(target) = try assigned_target(c.session.units) else { return false }
+    let msg = std.bytes.Bytes.new()
+    msg.push_u32_le(c.id)
+    msg.push_bytes(target)
+    if !link.send(0x21,true,msg) || !c.job(mut link,book,cfg,rolling,false,now) { return false }
+    emit(hub, .Difficulty { session: c.session.session_id.clone(), units: c.session.units.clone() })
+    true
+}
+
+// Job IDs advance by one for each issued assignment, including vardiff
+// revisions. Session.record_at only removes a prefix of this history.
+fn Sv2Channel.lookup(c: Sv2Channel, id: u32) -> Option<Issued> {
+    if id == 0 || id.to_u64() >= c.next_id { return .None }
+    let distance = c.next_id - id.to_u64()
+    if distance > c.session.issued.len() { return .None }
+    .Some(c.session.issued[c.session.issued.len()-distance].clone())
+}
+
+test "SV2 job IDs preserve older assignments and expire in order" {
+    let c = Sv2Channel { id: 7, extended: true, session: new_session(Config {},1,2,false), floor: "1" }
+    for i in 1..36 {
+        c.session.units = "$i"
+        c.session.record_at(100+i/3,i,1234)
+        c.next_id += 1
+    }
+    assert c.lookup(0).is_none() && c.lookup(3).is_none() && c.lookup(36).is_none()
+    assert c.lookup(4).is_some() && c.lookup(0xffffffff).is_none()
+    let .Some(job) = c.lookup(34) else { assert false; return }
+    assert job.units == "34" && job.generation == 111 && job.ntime_start == 1234
+}

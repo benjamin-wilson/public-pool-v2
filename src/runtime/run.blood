@@ -1,0 +1,65 @@
+namespace public_pool
+
+fn run(cfg: Config, authority: u64) -> u8 needs { Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net,
+    std.sys.Poll, std.tasks.Tasks } {
+    if cfg.binary_upstream != "" && Native.enable_return() == 0 {
+        std.sys.Stdio.eprintln("Unable to register the V1 return signal")
+        return 1
+    }
+    let seed = Native.random()
+    if seed == 0 { return 1 }
+    let ctx = if cfg.tls_listen == "" { 0u64 } else { Native.tls_context(cfg.cert, cfg.key) }
+    if cfg.tls_listen != "" && ctx == 0 {
+        std.sys.Stdio.eprintln("Could not load TLS certificate and private key")
+        return 1
+    }
+    defer Native.tls_release(ctx)
+    if cfg.server && Native.pq_init() == 0 {
+        std.sys.Stdio.eprintln("Server mode requires the PostgreSQL client library (libpq)")
+        return 1
+    }
+    let hub = create_hub(cfg.workers, seed)
+    defer close_hub(move hub)
+    if authority != 0 {
+        std.sys.Stdio.eprintln("SV2 mining listener ${cfg.sv2_listen} authority=${cfg.sv2_pubkey} channels=${cfg.sv2_limit}")
+    }
+    let poll_lane = cfg.workers + 8 + (if cfg.server { 1 } else { 0 })
+    let ipc_lane = poll_lane + (if cfg.longpoll_enabled { 1 } else { 0 })
+    let n = ipc_lane + (if cfg.ipc == "" { 0 } else { 1 }) + (if cfg.zmq == "" { 0 } else { 1 })
+    std.sys.Stdio.eprintln("Public Pool $VERSION stratum=${cfg.listen} workers=${cfg.workers} tasks=$n threads=${std.tasks.Tasks.width()}")
+    if std.tasks.Tasks.width() < n {
+        std.sys.Stdio.eprintln("Increase BLOOD_THREADS to at least $n for these listeners")
+        return 1
+    }
+    let _ = std.tasks.for_n_bounded(n, n) { i =>
+        if i < cfg.workers {
+            try {
+                worker(cfg, hub, hub.lanes[i], ctx, authority)?
+            } catch { std.sys.IoError { kind, .. } => stop_error(hub, "Worker $i failed ($kind)") }
+            let _ = hub.workers_done.fetch_add(1, .Release)
+        } else if i == cfg.workers {
+            try { acceptor(cfg, hub)? } catch {
+                std.sys.IoError { path, kind } => stop_error(hub, "Listener $path failed ($kind)"),
+                _ => stop_error(hub, "Invalid Stratum listener")
+            }
+        }
+        else if i == cfg.workers+1 { coordinator(cfg, hub) }
+        else if i == cfg.workers+2 { submitter(cfg, hub) }
+        else if i == cfg.workers+3 { statistics(hub, cfg.workers) }
+        else if i == cfg.workers+4 { local_writer(cfg, hub) }
+        else if i == cfg.workers+5 {
+            try { web_server(cfg,hub)? } catch {
+                std.sys.IoError { path, kind } => stop_error(hub, "HTTP $path failed ($kind)"),
+                _ => stop_error(hub, "Invalid HTTP listener")
+            }
+        }
+        else if i == cfg.workers+6 { recovery(cfg, hub) }
+        else if i == cfg.workers+7 { history_service(cfg, hub) }
+        else if cfg.server && i == cfg.workers+8 { replicate(cfg, hub) }
+        else if cfg.longpoll_enabled && i == poll_lane { longpoll(cfg, hub) }
+        else if cfg.ipc != "" && i == ipc_lane { mining_ipc(cfg,hub) }
+        else { notifier(cfg, hub) }
+        0u8
+    }
+    if hub.failed.load(.Acquire) { 1 } else { 0 }
+}
