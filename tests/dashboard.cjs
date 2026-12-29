@@ -126,7 +126,8 @@ async function test() {
     assert.equal(await page.locator('#sv2-line').isHidden(), true);
     assert.ok(await page.isHidden('#sv2-key-line'));
     assert.equal(await page.locator('#connection').isVisible(), true);
-    assert.equal(await page.textContent('#workers'), '2');
+    assert.equal(await page.textContent('#workers'), '1');
+    assert.match(await page.textContent('#stats-scope'), /share credit in the last 5 minutes/);
     assert.equal(await page.textContent('#block-rows .tag'), 'accepted');
     assert.match(await page.textContent('#block-rows'), /50\.00000000 BTC/);
     await page.waitForSelector('#score-rows time');
@@ -230,6 +231,9 @@ async function test() {
     assert.equal(await page.locator('#history-pages').isHidden(), true);
     assert.equal(await page.locator('#live-pages').isHidden(), true);
     assert.equal(await page.locator('#worker-rows tr').count(), 2);
+    assert.equal(await page.textContent('#workers'), '1');
+    assert.deepEqual((await page.locator('#worker-rows .worker-state').allTextContents()).sort(),
+      ['Active', 'Awaiting credit']);
     assert.match(await page.textContent('#worker-rows'), /<b>south<\/b>/);
     assert.equal(await page.locator('#worker-rows b').count(), 0);
     const wide = page.locator('#worker-rows td[data-column="Difficulty"] button', { hasText: '50E' });
@@ -261,6 +265,9 @@ async function test() {
       assert.match(await page.textContent('#services'), /IPC notifications\s*2/);
     }
     assert.match(await page.textContent('#sessions'), /Closed after login/);
+    assert.match(await page.textContent('#worker-activity'), /Connected workers\s*2/);
+    assert.match(await page.textContent('#worker-activity'), /Credited in last 5 minutes\s*1/);
+    assert.match(await page.textContent('#worker-activity'), /No submissions\s*1/);
     assert.match(await page.textContent('#sessions'), /Write timeout/);
     assert.equal(await page.locator('#sv2-details').isHidden(), true);
     assert.match(await page.textContent('#rejections'), /Unknown job ID/);
@@ -304,6 +311,7 @@ async function test() {
     ];
     await page.route('**/api/v1/high-scores', route => route.fulfill({ json: scores }));
     let liveRate = 2.14e17;
+    let creditedWorkers = 21901;
     await page.route('**/api/v1/pool', (route) =>
       route.fulfill({
         json: {
@@ -324,6 +332,8 @@ async function test() {
           tls_port: v2only ? 0 : 14333,
           stratum_port: v2only ? 0 : 3333,
           connected: 50000,
+          active_workers: creditedWorkers,
+          active_worker_window_seconds: 300,
           miners: 16047,
           hashrate: liveRate,
           hashrate_window_seconds: 323,
@@ -412,7 +422,14 @@ async function test() {
     liveRate = 2.14e17;
     await page.getByRole('button', { name: '24h', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('#cursor').textContent.includes('accepted in 24h'));
-    assert.equal(await page.textContent('#workers'), '50,000');
+    assert.equal(await page.textContent('#workers'), '21,901');
+    creditedWorkers = undefined;
+    await page.waitForFunction(() => document.querySelector('#workers').textContent === '—');
+    assert.match(await page.textContent('#stats-scope'), /active worker count is unavailable/);
+    creditedWorkers = 0;
+    await page.waitForFunction(() => document.querySelector('#workers').textContent === '0');
+    creditedWorkers = 21901;
+    await page.waitForFunction(() => document.querySelector('#workers').textContent === '21,901');
     assert.equal(await page.textContent('#accepted'), '168.9M');
     assert.equal(await page.textContent('#best'), '50E');
     assert.equal(await page.textContent('#difficulty'), '2.696e+67');

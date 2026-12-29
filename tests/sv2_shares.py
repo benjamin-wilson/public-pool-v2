@@ -93,11 +93,14 @@ def run(binary,root,server=False):
             with Peer(port,pub) as p:
                 p.negotiate()
                 old=p.start(address+'.automatic',1,True)
+                eventually(lambda:pool()['connected']==1)
+                assert pool()['active_workers']==0
                 assert old['target']==D1*250000
                 new=difficulty(p,old,1)
                 # The earlier assignment keeps its credit and its header
                 # cannot be resubmitted against the new, easier target.
                 proof=accept(p,old,5,0x20,hashes,4)
+                eventually(lambda:pool()['active_workers']==1)
                 replay=PACK('<III',new['channel'],6,new['job'])+proof[12:]
                 p.send(0x1b,replay)
                 rejected(p,0x1d,'duplicate-share',new['channel'],6)
@@ -118,9 +121,12 @@ def run(binary,root,server=False):
                 p.negotiate(1)
                 small=p.start(address+'.standard',2)
                 accept(p,small,42,0x10000000,hashes,4)
+                eventually(lambda: any(w['active'] and w['protocol']=='sv2-standard'
+                                      for w in web(api,'/api/v1/miners/'+address)['workers']))
             fixed_versions(core,port,pub,address,hashes)
             eventually(lambda:pool()['connected']==0 and pool()['accepted']==len(hashes))
             state=pool()
+            assert state['active_workers']==0
             assert state['stale']==0 and state['rejected']==2 and state['missed_events']==0
             assert state['missed_shares']==0 and not core.submissions
     cmd=[binary,'audit',address,'--config',path,'--show-shares']

@@ -1,0 +1,66 @@
+namespace public_pool
+
+test "active worker requires positive credit, expires at 300 seconds and leaves on disconnect" {
+    let live = Live {}
+    let share = sample_share(1000,1)
+    let sid = share.miner.session.clone()
+    live.apply(.Connect(share.miner.clone()))
+    live.apply(.Difficulty { session: sid.clone(), units: "1000000" })
+    assert live.activity(1000).no_submissions == 1 && live.activity(1000).active == 0
+    live.apply(.Rejected { session: sid.clone(), stale: true })
+    live.apply(.Rejected { session: sid.clone(), stale: false })
+    assert live.activity(1000).uncredited == 1
+    let block = share.clone()
+    block.candidate = true
+    block.assigned.text = "50000000000000000000000000"
+    block.credited.text = "0"
+    live.apply(.Accepted(block.clone()))
+    assert live.activity(1000).uncredited == 1 && live.activity(1000).active == 0
+    live.apply(.Accepted(share.clone()))
+    live.apply(.Accepted(share.clone()))
+    assert live.activity(1000).active == 1 && live.activity(1000).uncredited == 0
+    block.at_us = 1200*1000000
+    live.apply(.Accepted(block))
+    live.apply(.Rejected { session: sid.clone(), stale: false })
+    assert live.activity(1299).active == 1
+    assert live.activity(1300).active == 0 && live.activity(1300).expired == 1
+    live.apply(.Accepted(sample_share(1301,2)))
+    live.apply(.Accepted(share.clone()))
+    assert live.activity(1600).active == 1 && live.activity(1601).active == 0
+    live.apply(.Disconnect(sid.clone()))
+    live.apply(.Disconnect(sid.clone()))
+    live.apply(.Accepted(sample_share(1602,3)))
+    assert live.activity(1602).connected == 0 && live.activity(1602).active == 0
+    assert live.workers.credited == 0 && live.workers.submitted == 0
+}
+
+test "active worker buckets keep overlapping sessions, recycled slots and reconnects independent" {
+    let live = Live {}
+    let a = sample_share(800,1)
+    let b = sample_share(800,2)
+    b.miner.session = "sv2s-2"
+    let c = sample_share(1100,3)
+    c.miner.session = "sv2e-3"
+    live.apply(.Connect(a.miner.clone()))
+    live.apply(.Connect(b.miner.clone()))
+    live.apply(.Connect(c.miner.clone()))
+    live.apply(.Accepted(a.clone()))
+    live.apply(.Accepted(b.clone()))
+    assert live.activity(800).active == 2 && live.activity(800).no_submissions == 1
+    b.at_us = 950*1000000
+    live.apply(.Accepted(b.clone()))
+    assert live.activity(1099).active == 2 && live.activity(1100).active == 1
+    live.apply(.Accepted(c.clone()))
+    live.apply(.Disconnect(a.miner.session.clone()))
+    assert live.activity(1100).active == 2
+    live.apply(.Disconnect(b.miner.session.clone()))
+    assert live.activity(1100).active == 1 && live.activity(1100).connected == 1
+    a.miner.session = "reconnected"
+    live.apply(.Connect(a.miner.clone()))
+    live.apply(.Connect(a.miner.clone()))
+    live.apply(.Accepted(a.clone()))
+    assert live.activity(1100).active == 1 && live.activity(1100).expired == 1
+    live.apply(.Disconnect(c.miner.session.clone()))
+    assert live.activity(1100).active == 0 && live.activity(1100).connected == 1
+    assert !worker_active(std.u64.MAX,1) && !worker_active(1,std.u64.MAX)
+}

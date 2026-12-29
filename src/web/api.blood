@@ -18,6 +18,8 @@ struct PoolView {
     ipc_online: bool
     ipc_notifications: u64
     connected: u64
+    active_workers: u64
+    active_worker_window_seconds: u64 = WORKER_WINDOW
     miners: u64
     hashrate: f64
     hashrate_window_seconds: u64
@@ -85,7 +87,8 @@ fn pool_view(cfg: Config, hub: Hub, now: u64, uptime: u64) -> PoolView {
             network: cfg.network.clone(), online: hub.online.load(.Acquire),
             ipc_enabled: cfg.ipc != "", ipc_online: hub.ipc_online.load(.Acquire), longpoll_enabled: cfg.longpoll_enabled,
             ipc_notifications: hub.ipc_notifications.load(.Relaxed),
-            connected: l.sessions.len(), miners: l.addresses.len(), hashrate: l.pool.rate(now),
+            connected: l.sessions.len(), active_workers: l.workers.count(now),
+            miners: l.addresses.len(), hashrate: l.pool.rate(now),
             hashrate_window_seconds: 300+now%60, hashrate_60s: l.recent.rate(now),
             accepted: l.pool.accepted, rejected: l.pool.rejected, stale: l.pool.stale, best: l.pool.best,
             fee_bps: cfg.fee.bps, fee_address: cfg.fee_address.clone(), stratum_port: port_number(cfg.listen),
@@ -132,6 +135,7 @@ fn network_view(hub: Hub, ns: u64) -> str {
 @derive(std.Json)
 struct WorkerView {
     worker: str, session: str, agent: str, tls: bool, protocol: str, connected_at: u64,
+    active: bool, last_credited_share: u64,
     hashrate: f64, accepted: u64, rejected: u64, stale: u64,
     best: f64, difficulty: std.json.Number, difficulty_micro: str, last_share: u64
 }
@@ -139,6 +143,7 @@ struct WorkerView {
 @derive(std.Json)
 struct MinerView {
     address: str, connected: u64, hashrate: f64, best: f64, accepted: u64,
+    active_workers: u64 = 0, active_worker_window_seconds: u64 = WORKER_WINDOW,
     rejected: u64, stale: u64, workers: Vec<WorkerView>
 }
 
@@ -150,8 +155,11 @@ fn miner_view(hub: Hub, address: str, now: u64, offset: u64) -> MinerView {
             for id in ids {
                 let .Some(s) = live.sessions.get_view(id) else { continue }
                 let rate = s.totals.rate(now)
+                let active = worker_active(s.last_credit,now)
+                if active { result.active_workers += 1 }
                 if result.connected >= offset && result.workers.len() < 250 {
                     result.workers.push(WorkerView { worker: s.miner.worker.clone(), session: id.clone(),
+                        active, last_credited_share: s.last_credit,
                         protocol: if id.starts_with("sv2e-") { "sv2-extended" }
                             else if id.starts_with("sv2s-") { "sv2-standard" } else { "v1" },
                         agent: s.miner.agent.clone(), tls: s.miner.tls, connected_at: s.miner.started,
@@ -172,8 +180,28 @@ fn miner_view(hub: Hub, address: str, now: u64, offset: u64) -> MinerView {
     }
 }
 
+// The four mutually exclusive groups cover authorized V1 sessions and
+// native SV2 channels. Relayed binary clients are counted upstream.
+@derive(std.Json)
+struct WorkerActivity {
+    window_seconds: u64 = WORKER_WINDOW
+    connected: u64
+    active: u64
+    expired: u64
+    uncredited: u64
+    no_submissions: u64
+}
+
+fn Live.activity(l: Live, now: u64) -> WorkerActivity {
+    let active = l.workers.count(now)
+    WorkerActivity { connected: l.sessions.len(), active,
+        expired: l.workers.credited-active, uncredited: l.workers.submitted-l.workers.credited,
+        no_submissions: l.sessions.len()-l.workers.submitted }
+}
+
 @derive(std.Json)
 struct Diagnostics {
+    worker_activity: WorkerActivity
     sv2: Sv2Counts = Sv2Counts {}
     sv2_capacity: u64 = 0
     auth_failures: AuthFailures = AuthFailures {}
@@ -211,9 +239,10 @@ fn percentile(bins: [u64;512], count: u64, p: u64, last: u64) -> u64 {
     last
 }
 
-fn diagnostics(cfg: Config, hub: Hub) -> Diagnostics {
+fn diagnostics(cfg: Config, hub: Hub, now: u64) -> Diagnostics {
     let generation = hub.generation.load(.Acquire)
     let d = Diagnostics { generation, sent: 0, first_us: 0, last_us: 0, p50_us: 0, p95_us: 0, p99_us: 0, p999_us: 0,
+        worker_activity: hub.live.with { mut live => live.activity(now) },
         sv2_capacity: if cfg.sv2_listen.is_empty() { 0 } else { cfg.sv2_limit },
         dropped: 0, connections: [], active: hub.active.load(.Relaxed), capacity: cfg.limit, refusals: refusals(hub),
         admitting: can_admit(cfg,hub), returning: hub.returning_lanes.load(.Acquire) != 0,
@@ -271,8 +300,9 @@ priv fn share_metrics(mut out: str, prefix: str, rejections: Rejections, invalid
 
 fn metrics(cfg: Config, hub: Hub, now: u64, uptime: u64) -> str {
     let p = pool_view(cfg,hub,now,uptime)
-    let d = diagnostics(cfg,hub)
+    let d = diagnostics(cfg,hub,now)
     let out = "public_pool_connected ${p.connected}\npublic_pool_hashrate ${p.hashrate}\npublic_pool_accepted_total ${p.accepted}\npublic_pool_rejected_total ${p.rejected}\npublic_pool_stale_total ${p.stale}\npublic_pool_dropped_total ${d.dropped}\npublic_pool_dropped_events_total ${p.missed_events}\npublic_pool_unsaved_shares_total ${p.missed_shares}\npublic_pool_queued_candidates ${p.queued_candidates}\npublic_pool_dispatch_errors_total ${p.dispatch_errors}\npublic_pool_missed_block_writes_total ${p.missed_block_writes}\npublic_pool_retry_bytes ${p.retry_bytes}\npublic_pool_queued_events ${p.queued_events}\npublic_pool_queued_writes ${p.queued_writes}\npublic_pool_journal_batches ${p.journal_batches}\npublic_pool_journal_shares ${p.journal_shares}\npublic_pool_notification_writes ${d.sent}\npublic_pool_notification_first_us ${d.first_us}\npublic_pool_notification_p99_us ${d.p99_us}\npublic_pool_notification_last_us ${d.last_us}\npublic_pool_storage_ok ${if p.storage_ok { 1u64 } else { 0u64 }}\npublic_pool_ipc_enabled ${if p.ipc_enabled { 1u64 } else { 0u64 }}\npublic_pool_ipc_online ${if p.ipc_online { 1u64 } else { 0u64 }}\npublic_pool_ipc_notifications_total ${p.ipc_notifications}\npublic_pool_ready ${if p.online { 1u64 } else { 0u64 }}\n"
+    out.push("public_pool_active_workers ${p.active_workers}\npublic_pool_active_worker_window_seconds ${p.active_worker_window_seconds}\n")
     out.push("public_pool_hashrate_60s ${p.hashrate_60s}\npublic_pool_hashrate_window_seconds ${p.hashrate_window_seconds}\n")
     out.push("public_pool_active_sockets ${d.active}\npublic_pool_capacity ${d.capacity}\npublic_pool_admitting ${if d.admitting { 1u64 } else { 0u64 }}\n")
     out.push("public_pool_sv2_capacity ${d.sv2_capacity}\npublic_pool_sv2_sockets ${d.sv2.sockets}\n")

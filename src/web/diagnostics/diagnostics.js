@@ -68,6 +68,17 @@ function showDiagnostics(d, n) {
     }
   }
   entries('rejections', rejectionEntries(r));
+  const activity = d.worker_activity;
+  el('activity-details').hidden = !activity;
+  if (activity) {
+    entries('worker-activity', [
+      ['Connected workers', fmt(activity.connected)],
+      ['Credited in last 5 minutes', fmt(activity.active)],
+      ['Earlier credit only', fmt(activity.expired)],
+      ['Submitted without credit', fmt(activity.uncredited)],
+      ['No submissions', fmt(activity.no_submissions)],
+    ]);
+  }
   entries('sessions', [
     ['Active sockets', fmt(d.active) + ' / ' + fmt(d.capacity)],
     ['Sessions opened', fmt(s.opened)],

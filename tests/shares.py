@@ -75,6 +75,7 @@ def run(binary,root,server):
                 assert not core.submissions and len(hashes)==N
                 eventually(lambda:web(api,'/api/v1/pool')['accepted']==N)
                 pool = web(api,'/api/v1/pool')
+                assert pool['active_workers']==1 and pool['connected']==1
                 assert pool['rejected']==1 and pool['stale']==0 and pool['missed_events']==0
                 assert pool['missed_shares']==0 and pool['best']>=1e-6
                 if not server:
@@ -88,9 +89,12 @@ def run(binary,root,server):
                 eventually(lambda:abs(web(api,'/api/v1/pool')['hashrate_60s']/expected_rate-1)<1e-9)
                 miner = web(api,'/api/v1/miners/'+address)
                 assert miner['accepted']==N and miner['workers'][0]['worker']==worker
+                assert miner['active_workers']==1 and miner['workers'][0]['active']
+                assert miner['workers'][0]['last_credited_share']==miner['workers'][0]['last_share']
                 assert miner['hashrate']>0
                 session = miner['workers'][0]['session']
             eventually(lambda:web(api,'/api/v1/miners/'+address)['connected']==0)
+            assert web(api,'/api/v1/pool')['active_workers']==0
             # New work commits the remaining partial standalone snapshot.
             # Without a template change this can take up to 30 seconds.
             core.publish()

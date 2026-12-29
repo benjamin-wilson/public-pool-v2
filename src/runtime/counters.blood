@@ -249,12 +249,12 @@ test "diagnostics combine lanes independently of the current generation" {
             r.closed(.IdleTimeout,true)
         }
         let cfg = Config { server: true, limit: 100 }
-        let d = diagnostics(cfg,hub)
+        let d = diagnostics(cfg,hub,0)
         assert !d.return_available
         cfg.binary_upstream = "127.0.0.1:3334"
-        assert diagnostics(cfg,hub).return_available
+        assert diagnostics(cfg,hub,0).return_available
         hub.return_before.store(1,.Release)
-        assert !diagnostics(cfg,hub).return_available
+        assert !diagnostics(cfg,hub,0).return_available
         assert d.workers_reporting == 1 && d.dropped == 5
         assert d.sessions.closed_before_auth == 2 && d.sessions.closed_after_auth == 4
         assert d.sessions.write_failure == 1 && d.sessions.write_timeout == 1

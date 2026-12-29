@@ -361,7 +361,12 @@ function showWorkers(miner) {
   rows(
     'worker-rows',
     miner.workers.map((w) => {
-      const label = textTag('span', w.worker);
+      const label = textTag('span', '');
+      label.append(textTag('bdi', w.worker));
+      if (typeof w.active === 'boolean') {
+        const state = w.active ? 'Active' : w.last_credited_share ? 'No recent credit' : 'Awaiting credit';
+        label.append(textTag('small', state, w.active ? 'worker-state credited' : 'worker-state'));
+      }
       const protocol = w.protocol === 'sv2-extended' ? 'SV2 Extended'
         : w.protocol === 'sv2-standard' ? 'SV2 Standard' : w.tls ? 'V1 TLS' : 'V1 TCP';
       label.title = w.agent + ' · ' + protocol + ' · ' + w.session;
@@ -441,7 +446,19 @@ function showStats(data) {
   minute.hidden = !Number.isFinite(data.hashrate_60s);
   minute.textContent = minute.hidden ? '' : 'Last 60s  ' + rate(data.hashrate_60s);
   minute.title = 'Credited work over the last 60 complete seconds, including idle time';
-  set('workers', fmt(data.connected));
+  // Older servers expose only connections. Never present these as workers
+  // with accepted work, even when that is the only available count.
+  const measured = Number.isSafeInteger(data.active_workers) && data.active_workers >= 0 &&
+    data.active_workers <= data.connected && data.active_worker_window_seconds === 300;
+  set('workers', measured ? fmt(data.active_workers) : '—');
+  set(
+    'stats-scope',
+    (measured
+      ? 'Active workers are connected and earned share credit in the last 5 minutes. '
+      : 'The active worker count is unavailable. ') +
+      (address ? 'Share counts cover connected workers.' : 'Share counts cover this server run.') +
+      ' Best difficulty includes saved history.',
+  );
   set('best', diff(Math.max(data.best, historyData?.best || 0)));
   for (const key of ['accepted', 'rejected', 'stale']) {
     const label = fmt(data[key]);
@@ -596,11 +613,7 @@ function navigate() {
   el('address').placeholder = address ? 'Look up another address' : 'Enter a Bitcoin address';
   set('selected', address);
   set('rate-label', address ? 'Address hashrate' : 'Solo hashrate');
-  set(
-    'stats-scope',
-    (address ? 'Share counts cover live workers.' : 'Share counts cover this server run.') +
-      ' Best difficulty includes saved history.',
-  );
+  set('stats-scope', '');
   set('history-range', '· ' + range);
   set(
     'title',

@@ -76,6 +76,14 @@ python3 tests/blocks.py --transactions 2500
   hostname and a mismatched key. It rotates the leaf and key, restarts
   the pool, reconnects with the same root and verifies a tagged block.
   Unix archive checks repeat this with the extracted executable.
+- `tests/networks.py` starts a private node with six known headers and
+  only two validated blocks. It checks closed admission during catch-up
+  and the height of the first job after the remaining blocks arrive.
+- `src/storage/activity_tests.blood` checks the rolling 300-second credit
+  window, disconnects, out-of-order events, stale slots and rejected work.
+  The V1 and SV2 fixtures check that a connected worker needs positive
+  credit to count as active. The browser fixture covers older servers
+  without these counters.
 - `tests/faults.py` exercises delayed and invalid templates, sync transitions,
   late solutions, uncertain RPC responses and byte-for-byte recovery of a
   50-exadiff job after restart using a synthetic RPC fixture.

@@ -55,7 +55,7 @@ fn route(cfg: Config, hub: Hub, token: u64, uri: str, now: u64, ns: u64, uptime:
         return Response { mime: "text/plain; version=0.0.4", body: metrics(cfg,hub,now,uptime) }
     }
     if cfg.diagnostics && path == "/api/v1/diagnostics" {
-        return Response { body: std.json.encode(diagnostics(cfg,hub)) }
+        return Response { body: std.json.encode(diagnostics(cfg,hub,now)) }
     }
     if path == "/api/v1/pool" { return Response { body: std.json.encode(pool_view(cfg,hub,now,uptime)) } }
     if path == "/api/v1/network" { return Response { body: network_view(hub,ns) } }

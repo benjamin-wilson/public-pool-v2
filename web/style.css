@@ -811,6 +811,15 @@ tbody tr:hover {
 #worker-panel table {
   text-align: right;
 }
+.worker-state {
+  display: block;
+  margin-top: 3px;
+  color: var(--sub);
+  font-size: 12px;
+}
+.worker-state.credited {
+  color: #64e4b1;
+}
 #history-panel tr > :first-child,
 #worker-panel tr > :first-child {
   text-align: left;

@@ -180,9 +180,17 @@ curl -fsS "$base/api/v1/miners/$ADDRESS/history?range=24h&offset=0"
   are empty on wildcard binds, disabled listeners and nonlocal web servers.
   `fee_bps` and `fee_address` describe
   the configured operator fee.
-- `online` matches readiness. `connected` counts authorized sessions. `miners`
-  counts active addresses. `accepted`, `rejected` and `best` are since startup
-  for the pool and per active session for the miner. `stale` is a subset of
+- `online` matches readiness. `connected` counts authorized V1 sessions and
+  native SV2 channels. `miners` counts distinct payout addresses among them.
+  Both include workers that have yet to earn credit.
+- `active_workers` counts currently connected sessions and channels with
+  positive share credit in the last `active_worker_window_seconds` (300 seconds).
+  A worker leaves the count on disconnect or when its last credit reaches
+  300 seconds old. Duplicate, rejected and zero-credit submissions do not
+  refresh the window. Sessions with the same worker name count separately.
+  A slow miner can stay connected for hours between credited shares.
+- `accepted`, `rejected` and `best` are since startup
+  for the pool and per connected session for the miner. `stale` is a subset of
   `rejected`. The live `hashrate` estimates credited work across five complete
   minutes and the current partial minute. The pool exposes this denominator
   in `hashrate_window_seconds` (300–359). For short tests compare
@@ -209,11 +217,15 @@ curl -fsS "$base/api/v1/miners/$ADDRESS/history?range=24h&offset=0"
   `missed_block_writes` counts recovery copies or status updates the local
   queue could not accept. Check Core and the local journal if either error
   counter increases.
-- Address responses contain `address`, `connected`, `hashrate`, `best`, `accepted`,
-  `rejected`, `stale` and `workers`. Each worker also identifies its `worker`,
+- Address responses contain `address`, `connected`, `active_workers`,
+  `active_worker_window_seconds`, `hashrate`, `best`, `accepted`, `rejected`,
+  `stale` and `workers`. Counts cover every connected session for the address
+  across all pages. Each worker also identifies its `worker`,
   `session`, `agent`, `tls`, `connected_at`, `difficulty`, `difficulty_micro` and `last_share`.
-  The latter is zero before its first accepted share. Add `?offset=250` for
-  the next page of up to 250 active sessions. Ordering can change on disconnect.
+  The latter is zero before its first accepted share. `active` marks a worker
+  inside the credit window. `last_credited_share` is the Unix time in seconds
+  of its last positive credit, or zero if none. Add `?offset=250` for
+  the next page of up to 250 connected sessions. Ordering can change on disconnect.
   `difficulty_micro` is an exact integer string in millionths. Use it when
   JSON numbers are parsed as binary floating point. The dashboard abbreviates
   large values, for example `50E`. Select an abbreviated assignment for all digits.
@@ -309,6 +321,10 @@ forwarded binary connections. The pool's `connected` counts authorized
 V1 sessions and native SV2 channels. `workers_reporting` indicates how many loops have reported the
 latest generation. Per-loop counters can lag by one sweep.
 
+- `worker_activity` splits `connected` into four mutually exclusive groups.
+  `active` earned credit within `window_seconds`, `expired` last earned credit
+  earlier, `uncredited` submitted without earning credit, and `no_submissions`
+  has yet to submit. A quiet session alone is insufficient evidence of abuse.
 - `sv2_capacity` is the configured channel limit. `sv2` includes active
   sockets, Standard and Extended channels, handshakes, jobs, timeouts,
   errors, share counters and its own `rejections` and `invalid_shares`.
@@ -373,6 +389,7 @@ All metrics have the prefix `public_pool_`.
 | `binary_active`, `binary_total`, `binary_failures_total` | Binary forwarding gauges and counters |
 | `ipc_enabled`, `ipc_online`, `ipc_notifications_total` | IPC configuration, connection state and tip-change count |
 | `connected`, `hashrate` | Live session count and estimated hashes per second |
+| `active_workers`, `active_worker_window_seconds` | Connected workers with recent share credit and the rolling window in seconds |
 | `hashrate_60s`, `hashrate_window_seconds` | Last complete 60 seconds of pool work in hashes per second and the longer estimate's actual duration |
 | `accepted_total`, `rejected_total`, `stale_total` | Process share counters |
 | `authorization_failures_total{reason}`, `login_timeouts_total{stage}` | Initial login failures and connection progress at timeout |

@@ -63,16 +63,62 @@ fn Totals.rate(t: Totals, now: u64) -> f64 {
     difficulty_sum * 4294967296.0 / (300 + now%60).to_f64()
 }
 
+// Each connected session owns at most one count, in the second of its most
+// recent positive credit. A dashboard read costs 300 slots even on a busy
+// server. No timer, database read or walk of the session map is required.
+const WORKER_WINDOW: u64 = 300
+
+fn worker_active(last_credit: u64, now: u64) -> bool {
+    last_credit != 0 && last_credit <= now && now-last_credit < WORKER_WINDOW
+}
+
+struct WorkerWindow {
+    seconds: [u64; 300] = [0u64; 300]
+    counts: [u64; 300] = [0u64; 300]
+    submitted: u64 = 0
+    credited: u64 = 0
+}
+
+fn WorkerWindow.remove_credit(mut w: WorkerWindow, second: u64) {
+    let i = second % WORKER_WINDOW
+    // The slot may already belong to a newer generation of workers.
+    if w.seconds[i] == second && w.counts[i] > 0 { w.counts[i] -= 1 }
+}
+
+fn WorkerWindow.record(mut w: WorkerWindow, previous: u64, second: u64) {
+    if second <= previous { return }
+    if previous == 0 { w.credited += 1 } else { w.remove_credit(previous) }
+    let i = second % WORKER_WINDOW
+    if w.seconds[i] > second { return }
+    if w.seconds[i] != second {
+        w.seconds[i] = second
+        w.counts[i] = 0
+    }
+    w.counts[i] += 1
+}
+
+fn WorkerWindow.count(w: WorkerWindow, now: u64) -> u64 {
+    let active = 0u64
+    for i in 0..WORKER_WINDOW {
+        if worker_active(w.seconds[i],now) { active += w.counts[i] }
+    }
+    active
+}
+
 struct Active {
     miner: Miner
     address_index: u64
     assigned: str = "0"
+    last_credit: u64 = 0
     totals: Totals = Totals {}
 }
+
+fn Active.submitted(a: Active) -> bool { a.totals.accepted != 0 || a.totals.rejected != 0 }
 
 struct Live {
     pool: Totals = Totals {}
     recent: RecentWork = RecentWork {}
+    workers: WorkerWindow = WorkerWindow {}
     sessions: Map<str,Active> = Map.new<str,Active>()
     addresses: Map<str,Vec<str>> = Map.new<str,Vec<str>>()
 }
@@ -80,6 +126,7 @@ struct Live {
 fn Live.apply(mut live: Live, event: Event) {
     match event {
         .Connect(m) => {
+            if live.sessions.contains(m.session) { return }
             let pos = 0u64
             if live.addresses.index_of_opt(m.address) is .Some(i) {
                 live.addresses.with_value_mut(i) { mut ids => pos = ids.len(); ids.push(m.session.clone()) }
@@ -88,6 +135,11 @@ fn Live.apply(mut live: Live, event: Event) {
         },
         .Disconnect(sid) => {
             if live.sessions.remove(sid) is .Some(active) {
+                if active.submitted() { live.workers.submitted -= 1 }
+                if active.last_credit != 0 {
+                    live.workers.remove_credit(active.last_credit)
+                    live.workers.credited -= 1
+                }
                 let address = active.miner.address
                 if live.addresses.index_of_opt(address) is .Some(i) {
                     // Constant-time disconnect even when a whole farm
@@ -112,17 +164,32 @@ fn Live.apply(mut live: Live, event: Event) {
             live.pool.credit(share, difficulty)
             live.recent.add(share.at_us/1000000, difficulty)
             if live.sessions.index_of_opt(share.miner.session) is .Some(i) {
-                live.sessions.with_value_mut(i) { mut a => a.totals.credit(share, difficulty) }
+                // Valid block solutions below the assigned share threshold
+                // still reach Core. Only positive work proves recent activity.
+                let second = if share.credited.text == "0" { 0u64 } else { share.at_us/1000000 }
+                let previous = 0u64
+                let first = false
+                live.sessions.with_value_mut(i) { mut a =>
+                    first = !a.submitted()
+                    previous = a.last_credit
+                    a.last_credit = std.num.max(previous,second)
+                    a.totals.credit(share, difficulty)
+                }
+                if first { live.workers.submitted += 1 }
+                live.workers.record(previous,second)
             }
         },
         .Rejected { session, stale } => {
             live.pool.rejected += 1
             if stale { live.pool.stale += 1 }
             if live.sessions.index_of_opt(session) is .Some(i) {
+                let first = false
                 live.sessions.with_value_mut(i) { mut a =>
+                    first = !a.submitted()
                     a.totals.rejected += 1
                     if stale { a.totals.stale += 1 }
                 }
+                if first { live.workers.submitted += 1 }
             }
         },
         .Difficulty { session, units } => {

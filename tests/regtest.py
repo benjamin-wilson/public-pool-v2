@@ -243,6 +243,14 @@ raw_days = 14
                 live = web(api,'/api/v1/pool')
                 assert live['connected']==2 and live['miners']==2
                 earned = [credit(digest,16000000),credit(digest2,4000000)]
+                active = sum(amount>0 for amount in earned)
+                assert live['active_workers']==active and live['active_worker_window_seconds']==300
+                activity = web(api,'/api/v1/diagnostics')['worker_activity']
+                assert activity==dict(connected=2,active=active,uncredited=2-active,expired=0,
+                                      no_submissions=0,window_seconds=300),activity
+                metrics = web(api,'/metrics').splitlines()
+                assert f'public_pool_active_workers {active}' in metrics
+                assert 'public_pool_active_worker_window_seconds 300' in metrics
                 assert live['rejected']==4 and live['stale']==1 and not live['missed_events']
                 reasons = dict(stale_tip=1, low_difficulty=1, duplicate=1, invalid=1, expired_job=0, unknown_job=0)
                 eventually(lambda: web(api, '/api/v1/diagnostics')['rejections'] == reasons)
@@ -260,6 +268,8 @@ raw_days = 14
                 status = web(api,primary)
                 assert status['workers'][0]['worker']=='one' and status['workers'][0]['difficulty']==8
                 assert status['accepted']==1 and status['best']>0
+                assert status['active_workers']==int(earned[0]>0)
+                assert status['workers'][0]['active']==bool(earned[0])
                 assert web(api,primary+'/workers?offset=1')==[]
                 assert web(api,'/api/v1/miners/'+addresses[1]+'/workers')[0]['tls']
                 eventually(lambda:len(web(api,'/api/v1/blocks'))==2)
@@ -302,6 +312,7 @@ raw_days = 14
         with process(cmd, root/'restart.log', env) as restarted:
             eventually(lambda:web(api,'/api/v1/pool')['storage_ok'],25)
             assert web(api,'/api/v1/pool')['connected']==0
+            assert web(api,'/api/v1/pool')['active_workers']==0
             assert len(web(api,'/api/v1/blocks'))==2
             assert web(api,primary+'/workers')==[]
             if args.profile=='server':
