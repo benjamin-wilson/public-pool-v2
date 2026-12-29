@@ -10,29 +10,44 @@ fn listen_at(addr: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoErr
     listener
 }
 
+// Apply the kernel deadline only to miner connections. A quiet worker can
+// take hours to find a share while its TCP stack acknowledges every job.
+priv fn mining_listener(addr: str, cfg: Config) -> std.os.Fd needs { Native, std.sys.Net }
+        fails { std.sys.IoError, Malformed, Invalid } {
+    let listener = listen_at(addr)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    if cfg.tcp_user_timeout_seconds != 0 {
+        let ms = (cfg.tcp_user_timeout_seconds*1000).to_u32()
+        if Native.tcp_user_timeout(listener.borrow().raw_fd(),ms) == 0 {
+            fail Invalid { message: "Could not set TCP_USER_TIMEOUT on Stratum listener $addr" }
+        }
+    }
+    listener
+}
+
 fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
     let _ = try std.sys.Poll.close(mut poll)
 }
 
 fn acceptor(cfg: Config, hub: Hub) needs { Native, std.sys.Poll, std.sys.Net, std.sys.Clock }
-    fails { std.sys.IoError, Malformed } {
+    fails { std.sys.IoError, Malformed, Invalid } {
     let poll = std.sys.Poll.open()?
     defer close_poll(mut poll)
-    let listener: Option<std.os.Fd> = if cfg.listen != "" { Option.Some(listen_at(cfg.listen)?) } else { Option.None }
+    let listener: Option<std.os.Fd> = if cfg.listen != "" { Option.Some(mining_listener(cfg.listen,cfg)?) } else { Option.None }
     defer {
         if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     }
     if listener is .Some(fd) {
         std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     }
-    let tls: Option<std.os.Fd> = if cfg.tls_listen != "" { Option.Some(listen_at(cfg.tls_listen)?) } else { Option.None }
+    let tls: Option<std.os.Fd> = if cfg.tls_listen != "" { Option.Some(mining_listener(cfg.tls_listen,cfg)?) } else { Option.None }
     defer {
         if move tls is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     }
     if tls is .Some(fd) {
         std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     }
-    let sv2: Option<std.os.Fd> = if cfg.sv2_listen != "" { Option.Some(listen_at(cfg.sv2_listen)?) } else { Option.None }
+    let sv2: Option<std.os.Fd> = if cfg.sv2_listen != "" { Option.Some(mining_listener(cfg.sv2_listen,cfg)?) } else { Option.None }
     defer {
         if move sv2 is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     }

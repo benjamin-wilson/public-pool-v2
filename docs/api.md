@@ -114,7 +114,10 @@ A frame is limited to 8,192 bytes before LF. More than 64 requests in a
 one-second window or more than three malformed requests can disconnect the
 client. Authorize within 15 seconds and send traffic before the configured
 idle timeout (15 minutes by default). Very slow readers can be disconnected after ten seconds of
-blocked writes or on exceeding the 64 KiB output limit. A connection holds
+blocked writes or on exceeding the 64 KiB output limit. Linux server mode also defaults to
+a 180-second [TCP timeout](operations.md#monitoring-and-recovery) for unacknowledged
+data. A quiet miner that acknowledges its jobs does not need to submit a
+share within that interval. A connection holds
 at most 4,096 ordinary accepted hashes for its active jobs. Select a reasonable
 minimum difficulty for fast miners.
 

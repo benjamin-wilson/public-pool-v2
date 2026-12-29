@@ -67,6 +67,7 @@ integration: regtest
 	python3 tests/regtest.py
 	python3 tests/hardening.py
 	python3 tests/admission.py
+	python3 tests/tcp_timeout.py
 	python3 tests/reconnect.py
 	python3 tests/faults.py
 	python3 tests/networks.py

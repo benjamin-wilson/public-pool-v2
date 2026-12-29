@@ -46,6 +46,7 @@ request so Core can rotate it during restarts.
 | `stratum.max_connections` | 1,000 standalone, 100,000 server, range worker count to 1,000,000 |
 | `stratum.target_share_seconds` | 30, range 1–600 |
 | `stratum.idle_timeout_seconds` | 900 after login, range 60–86,400. Unauthenticated clients have 15 seconds |
+| `stratum.tcp_user_timeout_seconds` | Linux server default 180. Standalone and other systems default to 0. Use 30–86,400 seconds on Linux or 0 to keep the OS default |
 | `stratum.start_difficulty` | 100,000, at or above minimum |
 | `stratum.suggested_difficulty` | `fixed` honors a single miner suggestion for the connection. `initial` starts there and retargets. |
 | `stratum.minimum_difficulty` | 0.1, both difficulties must be between 0.000001 and the target-one limit of `65535 × 2²⁰⁸` |
@@ -356,6 +357,16 @@ fair, or validate the contents of the entire block. A value of zero can
 mean no retained data. This feature is intended for solo work analytics.
 
 ## Monitoring and recovery
+
+On Linux, the Stratum listeners can set [TCP_USER_TIMEOUT](https://man7.org/linux/man-pages/man7/tcp.7.html)
+to bound how long TCP waits for unacknowledged data or a closed receive
+window. This applies to plaintext, TLS and native SV2 miner sockets.
+The kernel can have pending data even when the pool's write queue is empty.
+A miner acknowledging jobs can take longer than this to find a share.
+The login deadline, idle timeout and output queue limits still apply.
+An outage exceeding the TCP timeout can require miners to reconnect.
+Set `POOL_STRATUM_TCP_USER_TIMEOUT_SECONDS=0` to retain the previous OS behavior.
+The option leaves the web listener and host TCP settings unchanged.
 
 Investigate `public_pool_dispatch_errors_total` immediately if it increases.
 The pool could not queue or assemble a candidate. Check Core's block state

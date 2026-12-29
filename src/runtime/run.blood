@@ -40,6 +40,7 @@ fn run(cfg: Config, authority: u64) -> u8 needs { Native, std.sys.Fs, std.sys.St
         } else if i == cfg.workers {
             try { acceptor(cfg, hub)? } catch {
                 std.sys.IoError { path, kind } => stop_error(hub, "Listener $path failed ($kind)"),
+                Invalid { message } => stop_error(hub, message),
                 _ => stop_error(hub, "Invalid Stratum listener")
             }
         }

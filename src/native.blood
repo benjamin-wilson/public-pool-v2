@@ -24,6 +24,8 @@ shareable extern service Native {
     fn db_copy(db: u64, mut dst: [u8]) -> i32 = "pp_db_copy"
     fn db_close(db: u64) = "pp_db_close"
     fn pg_copy(db: u64, sql: [u8], payload: [u8]) -> i32 = "pp_pg_copy"
+    fn tcp_user_timeout_supported() -> i32 = "pp_tcp_user_timeout_supported"
+    fn tcp_user_timeout(fd: i32, milliseconds: u32) -> i32 = "pp_tcp_user_timeout"
     fn socket_limit(id: u64) = "pp_socket_limit"
     fn setup(sockets: u64) -> i32 = "pp_init"
     fn cores() -> u64 = "pp_cores"

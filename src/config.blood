@@ -34,6 +34,7 @@ struct Config {
     share_seconds: u64 = 30
     adaptive_suggestions: bool = false
     idle_seconds: u64 = 900
+    tcp_user_timeout_seconds: u64 = 0
     fee: Fee = Fee {}
     fee_address: str = ""
     database: str = "pool.sqlite3"
@@ -65,6 +66,8 @@ cookie_file = ".cookie"
 listen = "127.0.0.1:3333"
 target_share_seconds = 30
 # idle_timeout_seconds = 900  # after authorization, 60 to 86400
+# Linux server default 180. Use 0 for the OS default on any platform.
+# tcp_user_timeout_seconds = 180  # unacknowledged TCP data, 30 to 86400
 start_difficulty = 100000
 # "initial" keeps variable difficulty enabled after mining.suggest_difficulty.
 # suggested_difficulty = "fixed"
@@ -330,6 +333,15 @@ fn config(text: str, override_profile: str, cores: u64) -> Config needs { std.sy
         _ => fail Invalid { message: "Expected stratum.suggested_difficulty fixed or initial" }
     }
     let idle_seconds = number(mut settings, "stratum.idle_timeout_seconds", 900, 60, 86400)?
+    let tcp_supported = Native.tcp_user_timeout_supported() != 0
+    let tcp_default = if server && tcp_supported { 180u64 } else { 0u64 }
+    let tcp_user_timeout_seconds = number(mut settings, "stratum.tcp_user_timeout_seconds", tcp_default, 0, 86400)?
+    if tcp_user_timeout_seconds != 0 {
+        if !tcp_supported { fail Invalid { message: "stratum.tcp_user_timeout_seconds requires Linux or 0" } }
+        if tcp_user_timeout_seconds < 30 {
+            fail Invalid { message: "stratum.tcp_user_timeout_seconds must be 0 or in 30..86400" }
+        }
+    }
     let initial = difficulty_units(setting(mut settings, "stratum.start_difficulty", "100000")?)
     let minimum = difficulty_units(setting(mut settings, "stratum.minimum_difficulty", "0.1")?)
     if minimum == "" || less_micro(initial,minimum) { fail Invalid { message: "Invalid minimum or starting difficulty" } }
@@ -351,8 +363,34 @@ fn config(text: str, override_profile: str, cores: u64) -> Config needs { std.sy
     if settings.len() > 0 { fail Invalid { message: "Unknown option ${settings.keys_view()[0]}" } }
     Config { server, network, rpc, auth, cookie, zmq, longpoll_enabled, ipc, listen, binary_upstream, tls_listen, cert, key, web, metrics, diagnostics, instance, stratum_endpoint, tls_endpoint, workers,
         sv2_listen, sv2_key, sv2_endpoint, sv2_limit,
-        limit, initial, minimum, share_seconds, adaptive_suggestions, idle_seconds, fee: Fee { bps, script }, fee_address, database, postgres,
+        limit, initial, minimum, share_seconds, adaptive_suggestions, idle_seconds, tcp_user_timeout_seconds,
+        fee: Fee { bps, script }, fee_address, database, postgres,
         raw_days, minute_days, ten_days, hour_days, daily_days }
+}
+
+test "TCP outstanding data timeout is bounded and independent of miner inactivity" {
+    provide { std.sys.Env.Empty, Native } {
+        let standalone = config(SAMPLE,"",4)?
+        assert standalone.tcp_user_timeout_seconds == 0
+        let base = "${SAMPLE}\npostgres = \"dbname=pool\""
+        let server = config(base,"server",4)?
+        let linux = Native.tcp_user_timeout_supported() != 0
+        assert server.tcp_user_timeout_seconds == (if linux { 180u64 } else { 0u64 })
+        let key = "# tcp_user_timeout_seconds = 180"
+        let disabled = config(base.replace(key,"tcp_user_timeout_seconds = 0"),"server",4)?
+        assert disabled.tcp_user_timeout_seconds == 0 && disabled.idle_seconds == 900
+        for value in ["30","180","86400"] {
+            let text = base.replace(key,"tcp_user_timeout_seconds = $value")
+            if linux {
+                let c = config(text,"server",4)?
+                assert "${c.tcp_user_timeout_seconds}" == value && c.idle_seconds == 900
+            } else { assert (try config(text,"server",4)).is_err() }
+        }
+        for value in ["-1","1","29","86401","18446744073709551616","30.5"] {
+            let text = base.replace(key,"tcp_user_timeout_seconds = $value")
+            assert (try config(text,"server",4)).is_err()
+        }
+    }
 }
 
 test "diagnostics are private by default and independent of metrics" {

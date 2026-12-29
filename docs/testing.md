@@ -36,6 +36,10 @@ python3 tests/blocks.py --transactions 2500
   A separate in-memory test forces the recorded header to meet its test target,
   corrupts its share metadata and evicts the original template. It checks for
   exactly one queued candidate and byte-identical reconstruction.
+- On Linux, `python3 tests/tcp_timeout.py` uses two local miners with a
+  private Core fixture. One stops reading until its TCP window fills. The
+  test checks that only this connection expires and that the other miner
+  can submit after being quiet for the same interval.
 - `make regtest` connects independent TCP and TLS clients to a real isolated
   regtest node with ZMQ. It verifies an actual fee-paying block, a separate
   operator output, a reorganization, version rolling, restart history and

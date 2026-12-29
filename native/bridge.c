@@ -146,6 +146,26 @@ uint64_t pp_cores(void) {
 }
 
 // Limit how much stale work the kernel can queue ahead of a clean job.
+int32_t pp_tcp_user_timeout_supported(void) {
+#if defined(__linux__) && defined(TCP_USER_TIMEOUT)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+// On Linux TCP_USER_TIMEOUT is inherited by accepted sockets. The timeout
+// is per connection and only runs while TCP has outstanding data.
+int32_t pp_tcp_user_timeout(int32_t fd, uint32_t milliseconds) {
+#if defined(__linux__) && defined(TCP_USER_TIMEOUT)
+    return setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &milliseconds, sizeof milliseconds) == 0;
+#else
+    (void)fd;
+    (void)milliseconds;
+    return 0;
+#endif
+}
+
 // The operating system may round up this advisory send-buffer size.
 void pp_socket_limit(uint64_t socket_id) {
     int bytes = 16384, on = 1;
