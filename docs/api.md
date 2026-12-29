@@ -272,6 +272,13 @@ times 2³² divided by the whole interval, including a partially filled last
 bucket. Pool charts may be cached for ten seconds. The newest address data
 can lag until refresh. An outage, retention limit or idle period can leave gaps.
 
+On the pool overview the green **Live** point replaces the open interval's
+rate. The one-hour chart uses `hashrate_60s`. Longer views use the same
+rolling `hashrate` as the headline. Hover over the point or press End on
+the focused chart to see its averaging window. Completed intervals and the
+number of accepted shares still come from the history response. Address
+charts use only that address's history.
+
 | `range` | Bucket size |
 |---|---|
 | `1h` | 60 seconds |

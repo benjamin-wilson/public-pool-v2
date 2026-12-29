@@ -92,6 +92,21 @@ const chartTime = new Intl.DateTimeFormat(undefined, {
   hourCycle: 'h23',
 });
 const chartDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+function averageLabel(seconds) {
+  return Number.isInteger(seconds)
+    ? Math.floor(seconds / 60) + 'm ' + String(seconds % 60).padStart(2, '0') + 's average'
+    : '5–6 min average';
+}
+// History includes the open interval at its full denominator. A cached
+// partial total cannot be prorated accurately using the browser's clock.
+// Keep its share count, but plot an explicitly labelled live pool rate.
+function livePoint(span) {
+  if (!historyData || address || !pool) return null;
+  if (span === 60 && Number.isFinite(pool.hashrate_60s))
+    return { value: pool.hashrate_60s, window: 'last 60s' };
+  if (!Number.isFinite(pool.hashrate)) return null;
+  return { value: pool.hashrate, window: averageLabel(pool.hashrate_window_seconds) };
+}
 function draw(pointer) {
   const { width: w, height: h } = canvas.getBoundingClientRect();
   if (!w || !h) return;
@@ -108,6 +123,10 @@ function draw(pointer) {
     const i = Math.floor((time - start) / span);
     if (i >= 0 && i < count) values[i] = n;
   }
+  const live = livePoint(span);
+  const last = count - 1;
+  if (live) values[last] = live.value;
+  const liveLabel = live ? 'Live · ' + live.window + ' · ' + rate(live.value) : '';
   const peak = Math.max(...values, 0);
   const unit = magnitude(peak);
   // Round the scale up to a readable step, keeping even isolated peaks visible.
@@ -143,18 +162,21 @@ function draw(pointer) {
     const i = Math.round((t * (count - 1)) / (ticks - 1));
     const date = new Date(1000 * (start + span * i));
     const stamp = (duration > 86400 ? chartDate : chartTime).format(date);
-    ctx.fillStyle = '#a5b7cf';
+    const current = live && i === last;
+    ctx.fillStyle = current ? '#61dfb2' : '#a5b7cf';
     ctx.textAlign = t === 0 ? 'left' : t === ticks - 1 ? 'right' : 'center';
-    ctx.fillText(stamp, x(i), h - 3, ((right - left) / (ticks - 1)) * 0.73);
+    ctx.fillText(current ? 'Live' : stamp, x(i), h - 3, ((right - left) / (ticks - 1)) * 0.73);
   }
   el('empty').hidden = !!top;
-  const emptyText = points.some((p) => p[2] > 0)
-    ? 'Blocks accepted, but no shares met the assigned difficulty.'
-    : 'No shares in this period';
+  const emptyText = points.some((p) => p[1] > 0)
+    ? 'Waiting for this interval to close'
+    : points.some((p) => p[2] > 0)
+      ? 'Blocks accepted, but no shares met the assigned difficulty.'
+      : 'No shares in this period';
   set('empty', historyData ? emptyText : 'Waiting for history');
   canvas.setAttribute(
     'aria-label',
-    top ? 'Hashrate over ' + range + '. Peak ' + rate(peak) + '.' : 'No recorded hashrate over ' + range,
+    top ? 'Hashrate over ' + range + '. Peak ' + rate(peak) + '. ' + liveLabel : 'No recorded hashrate over ' + range,
   );
   set('interval', historyData ? ago(span) + ' average' : 'No history');
   const accepted = points.reduce((sum, p) => sum + p[2], 0);
@@ -182,7 +204,7 @@ function draw(pointer) {
   if (pointer != null) {
     inspection = Math.round(Math.max(0, Math.min(1, (pointer - left) / (right - left))) * (count - 1));
   }
-  const i = inspection == null ? values.indexOf(peak) : Math.min(inspection, count - 1);
+  const i = inspection == null ? (live ? last : values.indexOf(peak)) : Math.min(inspection, last);
   if (inspection != null) {
     ctx.strokeStyle = '#9eafc9';
     ctx.lineWidth = 1;
@@ -193,13 +215,15 @@ function draw(pointer) {
     ctx.stroke();
     ctx.setLineDash([]);
     const date = new Date((start + span * i) * 1000);
-    const label = chartDate.format(date) + ' ' + chartTime.format(date) + ' · ' + rate(values[i]);
+    const label = live && i === last
+      ? liveLabel
+      : chartDate.format(date) + ' ' + chartTime.format(date) + ' · ' + rate(values[i]);
     set('cursor', label);
     canvas.setAttribute('aria-label', label);
   }
   ctx.beginPath();
   ctx.arc(x(i), y(values[i]), 3.5, 0, 2 * Math.PI);
-  ctx.fillStyle = '#ffbf52';
+  ctx.fillStyle = live && i === last ? '#61dfb2' : '#ffbf52';
   ctx.fill();
   ctx.strokeStyle = '#1c2b3f';
   ctx.lineWidth = 1.5;
@@ -412,10 +436,7 @@ function showNetwork(n) {
 function showStats(data) {
   const [amount, unit] = rate(data.hashrate).split(' ');
   el('rate').replaceChildren(amount + ' ', textTag('small', unit));
-  const period = data.hashrate_window_seconds;
-  set('rate-average', Number.isInteger(period)
-    ? Math.floor(period / 60) + 'm ' + String(period % 60).padStart(2, '0') + 's average'
-    : '5–6 min average');
+  set('rate-average', averageLabel(data.hashrate_window_seconds));
   const minute = el('rate-minute');
   minute.hidden = !Number.isFinite(data.hashrate_60s);
   minute.textContent = minute.hidden ? '' : 'Last 60s  ' + rate(data.hashrate_60s);
@@ -512,8 +533,11 @@ async function refresh(force = false) {
         } else if (p.storage_ok) {
           notice('Historical data is unavailable. Showing live statistics.');
         }
-        draw();
         showStats(currentStats);
+        draw();
+      } else if (!key) {
+        // Follow the live readout without polling historical storage more often.
+        draw();
       }
     }
     set('updated', 'Updated ' + new Date().toLocaleTimeString());

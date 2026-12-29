@@ -214,6 +214,11 @@ async function test() {
     await page.waitForSelector('#worker-rows span');
     await page.waitForSelector('#history-rows td[data-column]');
     assert.equal(await page.textContent('#selected'), address);
+    await page.waitForFunction(() => document.querySelector('#cursor').textContent.includes('Peak'));
+    await page.focus('#plot canvas');
+    await page.keyboard.press('End');
+    assert.doesNotMatch(await page.textContent('#cursor'), /Live/);
+    await page.keyboard.press('Escape');
     assert.equal(await page.locator('#connection').isHidden(), true);
     assert.equal(
       await page.evaluate(() => document.querySelector('#stats-scope').nextElementSibling.id),
@@ -298,6 +303,7 @@ async function test() {
       {rank: 3, best: 1.35e15, difficulty_micro: '', device: '', at: 0},
     ];
     await page.route('**/api/v1/high-scores', route => route.fulfill({ json: scores }));
+    let liveRate = 2.14e17;
     await page.route('**/api/v1/pool', (route) =>
       route.fulfill({
         json: {
@@ -319,7 +325,7 @@ async function test() {
           stratum_port: v2only ? 0 : 3333,
           connected: 50000,
           miners: 16047,
-          hashrate: 2.14e17,
+          hashrate: liveRate,
           hashrate_window_seconds: 323,
           hashrate_60s: 2.417e17,
           accepted: 168902341,
@@ -348,9 +354,18 @@ async function test() {
       (170 + 12 * Math.sin(i * 0.21) + 4 * Math.cos(i * 0.89) + 0.2 * i) * 1e15,
       1000000 + i,
     ]);
-    await page.route('**/api/v1/hashrate?*', (route) =>
-      route.fulfill({ json: { span: 600, duration: 86400, start, points, best: 0 } }),
-    );
+    // The newest interval is still filling. Its raw rate can be very low
+    // or the interval can be entirely absent at a minute boundary.
+    points[142][1] = 2.01e17;
+    points[143][1] = 1.2e15;
+    let historyReads = 0;
+    await page.route('**/api/v1/hashrate?*', (route) => {
+      historyReads++;
+      const short = new URL(route.request().url()).searchParams.get('range') === '1h';
+      return route.fulfill({ json: short
+        ? { span: 60, duration: 3600, start, points: [[start + 58 * 60, 2e17, 17]], best: 0 }
+        : { span: 600, duration: 86400, start, points, best: 0 } });
+    });
     await page.route('**/api/v1/blocks*', (route) => route.fulfill({ json: [] }));
     await page.goto(url + '/');
     await page.waitForFunction(() => document.querySelector('#cursor').textContent.includes('Peak'));
@@ -375,6 +390,28 @@ async function test() {
     assert.match(await page.textContent('#rate'), /214 PH\/s/);
     assert.equal(await page.textContent('#rate-average'), '5m 23s average');
     assert.match(await page.textContent('#rate-minute'), /Last 60s\s+241\.7 PH\/s/);
+    const total = points.reduce((sum, row) => sum + row[2], 0).toLocaleString('en-US');
+    assert.ok((await page.textContent('#cursor')).includes(total + ' accepted in 24h'));
+    await page.focus('#plot canvas');
+    await page.keyboard.press('End');
+    assert.equal(await page.textContent('#cursor'), 'Live · 5m 23s average · 214 PH/s');
+    await page.keyboard.press('ArrowLeft');
+    assert.match(await page.textContent('#cursor'), /· 201 PH\/s$/);
+    await page.keyboard.press('End');
+    const reads = historyReads;
+    liveRate = 2.21e17;
+    await page.waitForFunction(() => document.querySelector('#cursor').textContent.endsWith('221 PH/s'));
+    assert.equal(historyReads, reads, 'live updates must not add a history query');
+    await page.getByRole('button', { name: '1h', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('#cursor').textContent.includes('17 accepted in 1h'));
+    await page.focus('#plot canvas');
+    await page.keyboard.press('End');
+    assert.equal(await page.textContent('#cursor'), 'Live · last 60s · 241.7 PH/s');
+    await page.keyboard.press('ArrowLeft');
+    assert.match(await page.textContent('#cursor'), /· 200 PH\/s$/);
+    liveRate = 2.14e17;
+    await page.getByRole('button', { name: '24h', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('#cursor').textContent.includes('accepted in 24h'));
     assert.equal(await page.textContent('#workers'), '50,000');
     assert.equal(await page.textContent('#accepted'), '168.9M');
     assert.equal(await page.textContent('#best'), '50E');
