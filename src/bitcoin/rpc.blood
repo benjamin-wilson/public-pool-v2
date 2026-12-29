@@ -65,6 +65,11 @@ fn tip(cfg: Config, handle: u64) -> str needs { std.sys.Fs, Native }
     check_reply_keys(obj)?
     if obj.field("chain")?.as_str()? != chain_name(cfg) { fail RpcFailure { code: -1001 } }
     if obj.field("initialblockdownload")?.as_bool()? { fail RpcFailure { code: -1002 } }
+    // Core can leave IBD while it is still catching up to known headers.
+    let height = obj.field("blocks")?.as_u64()?
+    let headers = obj.field("headers")?.as_u64()?
+    if height > 2147483647 || headers > 2147483647 { fail Malformed { at: 0 } }
+    if headers != height { fail RpcFailure { code: -1008 } }
     std.enc.hex_32(parse_hash(obj.field("bestblockhash")?.as_str()?)?)
 }
 

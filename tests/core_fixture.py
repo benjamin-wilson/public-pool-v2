@@ -34,6 +34,7 @@ class Core:
         self.generation = 1000
         self.chain = 'regtest'
         self.ibd = False
+        self.header_lead = 0
         self.failed = False
         self.hidden = False
         self.bad = False
@@ -81,7 +82,8 @@ class Core:
             return 503,b''
         if method=='getblockchaininfo':
             self.tip_checks += 1
-            result = dict(chain=self.chain,initialblockdownload=self.ibd,bestblockhash=self.tip,blocks=self.height-1)
+            result = dict(chain=self.chain,initialblockdownload=self.ibd,bestblockhash=self.tip,
+                          blocks=self.height-1,headers=self.height-1+self.header_lead)
         elif method=='getblocktemplate':
             token = params[0].get('longpollid')
             with self.changed:

@@ -104,6 +104,7 @@ priv fn cli() -> u8 needs { Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.
                     -1003 => "the RPC tip changed during the probe, try again",
                     -1004 => "mining IPC unavailable, check the socket, permissions and Core version",
                     -1005 => "mining IPC and RPC tips differ, retry and check that both use the same node",
+                    -1008 => "Bitcoin Core block and header heights differ, waiting for synchronization",
                     _ => "check RPC connectivity and authentication"
                 }
                 std.sys.Stdio.eprintln("Core probe failed ($code) $detail")

@@ -172,7 +172,13 @@ def transitions(binary, root):
                 core.publish()
                 time.sleep(.25)
                 assert unavailable(api) and web(api,'/api/v1/network')['generation']==state['generation']
+                # Clearing IBD while catching up must not reopen admission.
+                core.header_lead = 1
                 core.ibd = False
+                checks = core.tip_checks
+                eventually(lambda:core.tip_checks >= checks+2)
+                assert unavailable(api) and web(api,'/api/v1/network')['generation']==state['generation']
+                core.header_lead = 0
                 eventually(lambda:web(api,'/health/ready'))
                 assert peer.job()[-1]
                 assert core.longpolling.wait(3)
@@ -184,7 +190,7 @@ def transitions(binary, root):
                 eventually(lambda:web(api,'/health/ready'))
                 assert peer.job()[-1]
                 assert web(api,'/api/v1/network')['prevhash']==core.tip
-                print('PASS re-entering IBD with an outstanding long poll, invalid data and recovery')
+                print('PASS re-entering IBD with an outstanding long poll, header lag, invalid data and recovery')
 
 
 if __name__=='__main__':

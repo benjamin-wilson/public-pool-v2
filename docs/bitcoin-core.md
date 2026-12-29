@@ -5,6 +5,25 @@ The pool does not need a wallet, private keys, transaction index or address inde
 A login authorizes its own payout script. Anyone can mine to any valid address
 on the configured network. Confirm that your miners are using the intended address.
 
+## Restarting after an outage
+
+Check `bitcoin-cli getblockchaininfo` and run `public-pool probe --config pool.toml`.
+Core can offer a template after leaving initial block download while it still
+has known headers to validate. At startup and on the regular chain check,
+the pool requires `initialblockdownload=false` and matching `blocks` and
+`headers` heights in the same reply.
+Probe code `-1008` means the heights differ.
+
+During a detected gap, `/health/live` stays available while `/health/ready`
+and `/health/admit` return 503. The pool retries automatically. It keeps the
+submission path open for solutions to previously issued jobs. A tip hint
+can wake the retry early. Healthy ZMQ notifications still go straight to
+the full template request.
+
+Matching heights only describe the chain the node knows about. After an
+outage, verify that Core has active peers, compare its tip with an independent
+source and check that the pool's `prevhash` equals Core's `bestblockhash`.
+
 ## Node settings
 
 Use a local node when possible. These lines enable RPC and an optional fast

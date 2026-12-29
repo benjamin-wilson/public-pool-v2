@@ -113,11 +113,14 @@ fn coordinator(cfg: Config, hub: Hub) needs { Native, std.sys.Fs, std.sys.Stdio,
         let fetch = false
         let checked_tip = ""
         if now >= next_check {
+            let syncing = false
             let best = try { tip(cfg, handle)? } catch {
                 RpcFailure { code } => {
                     if code == -1001 { stop_error(hub, "Bitcoin Core network does not match configuration"); return }
+                    syncing = code == -1008
                     if last_error == 0 || now - last_error >= 10000000000 {
-                        std.sys.Stdio.eprintln("Waiting for synchronized Bitcoin Core (HTTP/transport $code, -1002 means IBD)")
+                        if syncing { std.sys.Stdio.eprintln("Waiting for Bitcoin Core block and header heights to match") }
+                        else { std.sys.Stdio.eprintln("Waiting for synchronized Bitcoin Core (HTTP/transport $code, -1002 means IBD)") }
                         last_error = now
                     }
                     ""
@@ -127,7 +130,11 @@ fn coordinator(cfg: Config, hub: Hub) needs { Native, std.sys.Fs, std.sys.Stdio,
             if best == "" {
                 hub.online.store(false, .Release)
                 hint = TipHint {}
-                sleep_ms(500)
+                // A new header can briefly precede its block. Wake on the
+                // validation hint and recheck before issuing the first job.
+                if syncing {
+                    if hub.hints.recv_timeout(500000000) is .Ok(event) { hint = event }
+                } else { sleep_ms(500) }
                 continue
             }
             let changed = hub.archive.with { mut a =>

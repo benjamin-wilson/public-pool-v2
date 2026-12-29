@@ -13,6 +13,7 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import urllib.error
 
 from miner import Miner, base58, sha256d
 from regtest import Node, eventually, ports, process, web
@@ -51,6 +52,7 @@ def private_pair(stack, root, chain, challenge):
 def proposal(node, miner, job, address):
     _, prev, first, second, branch, version, bits, timestamp, clean = job
     assert not branch and clean
+    height = node('getblockcount')
     parent = bytes.fromhex(node('getbestblockhash'))[::-1]
     assert b''.join(bytes.fromhex(prev[i:i+8])[::-1] for i in range(0,64,8))==parent
     base = bytes.fromhex(first+miner.extra1+'00'*8+second)
@@ -65,16 +67,13 @@ def proposal(node, miner, job, address):
     data = (header+b'\x01'+raw).hex()
     result = node('getblocktemplate',json.dumps(dict(mode='proposal',data=data)))
     assert result in ('', None), result
-    assert node('getblockcount')==0
+    assert node('getblockcount')==height
 
 
-def run(binary, root, chain, challenge):
-    with ExitStack() as stack:
-        node = private_pair(stack,root,chain,challenge)
-        network = 'mainnet' if chain=='main' else chain
-        port,api = ports(2)
-        config = root/'pool.toml'
-        config.write_text(f'''network="{network}"
+def pool_config(root, node, network):
+    port,api = ports(2)
+    config = root/'pool.toml'
+    config.write_text(f'''network="{network}"
 [bitcoin]
 rpc_url="http://127.0.0.1:{node.port}"
 cookie_file={json.dumps(str(node.cookie))}
@@ -85,6 +84,57 @@ listen="127.0.0.1:{api}"
 [storage]
 path={json.dumps(str(root/'pool.db'))}
 ''')
+    return config,port,api
+
+
+def header_gap(binary, root):
+    """Core can return a valid-looking GBT before it has the known blocks."""
+    source_dir = root/'source'
+    source_dir.mkdir()
+    node,source = Node(root),Node(source_dir)
+    env = {k:v for k,v in os.environ.items() if not k.startswith('POOL_')}
+    with node.start(),source.start():
+        for peer in (node,source):
+            eventually(lambda:peer('getblockchaininfo')['chain']=='regtest')
+        address = base58(31)
+        hashes = source('generatetoaddress',6,address)
+        for digest in hashes[:2]:
+            assert node('submitblock',source('getblock',digest,0)) in ('',None)
+        for digest in hashes[2:]:
+            node('submitheader',source('getblockheader',digest,'false'))
+        state = node('getblockchaininfo')
+        assert not state['initialblockdownload'] and state['blocks']==2 and state['headers']==6
+        config,port,api = pool_config(root,node,'regtest')
+        probe = subprocess.run([binary,'probe','--config',str(config)],env=env,capture_output=True,timeout=10)
+        assert probe.returncode==1 and b'-1008' in probe.stderr,probe
+        log = root/'pool.log'
+        with process([binary,'--config',str(config)],log,env):
+            eventually(lambda:'block and header heights' in log.read_text())
+            eventually(lambda:web(api,'/health/live'))
+            for path in ('/health/ready','/health/admit'):
+                try:
+                    web(api,path)
+                except urllib.error.HTTPError as exc:
+                    assert exc.code==503
+                else:
+                    raise AssertionError(f'{path} succeeded during catch-up')
+            assert web(api,'/api/v1/network') is None
+            for digest in hashes[2:]:
+                assert node('submitblock',source('getblock',digest,0)) in ('',None)
+            eventually(lambda:web(api,'/health/ready'))
+            assert web(api,'/health/admit')['admit']
+            job = web(api,'/api/v1/network')
+            assert job['generation']==1 and job['prevhash']==hashes[-1] and job['height']==7,job
+            with Miner(port,address+'.check') as miner:
+                proposal(node,miner,miner.start(),address)
+            print('PASS Core out of IBD with 2 blocks and 6 headers, no early work, first job at 7')
+
+
+def run(binary, root, chain, challenge):
+    with ExitStack() as stack:
+        node = private_pair(stack,root,chain,challenge)
+        network = 'mainnet' if chain=='main' else chain
+        config,port,api = pool_config(root,node,network)
         env = {k:v for k,v in os.environ.items() if not k.startswith('POOL_')}
         probe = subprocess.run([binary,'probe','--config',str(config)], capture_output=True,env=env)
         if chain=='signet' and not challenge:
@@ -105,6 +155,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',default='build/public-pool')
     binary = parser.parse_args().binary
+    with tempfile.TemporaryDirectory(prefix='pp-headers-') as tmp:
+        header_gap(binary,Path(tmp))
     for chain,challenge in [('main',''),('testnet4',''),('signet','51'),('signet','')]:
         with tempfile.TemporaryDirectory(prefix='pp-net-') as tmp:
             run(binary,Path(tmp),chain,challenge)
