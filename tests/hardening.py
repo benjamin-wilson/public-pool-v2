@@ -43,6 +43,7 @@ def cli_checks(binary, cfg, env):
         ('POOL_STRATUM_LISTEN', '127.0.0.1:18446744073709551617'),
         ('POOL_STORAGE_RAW_DAYS', '18446744073709551617'),
         ('POOL_OPERATOR_FEE_BASIS_POINTS', '-1'), ('POOL_WEB_LISTEN', '[::1]:65536'),
+        ('POOL_WEB_DIAGNOSTICS', 'invalid'),
     ]:
         check(**{key: value})
     for bad in ['[unknown]\n', '"storage.path"="other"\n', '"a\\u001bprivate-marker"="x"\n',
@@ -231,8 +232,20 @@ def test(binary, root):
         cli_checks(binary, cfg, env)
         cfg.write_text(cfg.read_text().replace('[stratum]', '[stratum]\nstart_difficulty=5.0000000000000000000000001e19') + 'raw_days=7\n')
         log = root / 'pool.log'
+        with process([binary,'--config',str(cfg)],root/'public.log',{**env, 'POOL_WEB_DIAGNOSTICS':'disabled'}):
+            eventually(lambda:web(api,'/health/ready')['ready'])
+            assert 'diagnostic' not in web(api,'/').lower()
+            assert 'diagnostic' not in web(api,'/app.js').lower()
+            assert web(api,'/api/v1/pool')['online']
+            for path in ('/api/v1/diagnostics', '/diagnostics.js', '/diagnostics'):
+                req = f'GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n'
+                result = raw_http(api, req.encode())
+                assert result.startswith(b'HTTP/1.1 404 '), (path, result[:100])
+            print('PASS disabled diagnostics omit the operator view, script and API')
         with process([binary,'--config',str(cfg)],log,env):
             eventually(lambda:web(api,'/health/ready')['ready'])
+            assert 'id="diagnosticsLink"' in web(api,'/')
+            assert 'function showDiagnostics' in web(api,'/diagnostics.js')
             http_checks(api)
             framing_checks(port)
             digest = miner_checks(port,api,core)

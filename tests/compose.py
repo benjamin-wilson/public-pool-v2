@@ -51,7 +51,7 @@ def run(root, server):
 
     def configure(user, password):
         values = dict(POOL_PORT=listen, POOL_WEB_PORT=api, POOL_NETWORK='regtest',
-                      POOL_WEB_METRICS='enabled', POOL_STRATUM_WORKERS=2,
+                      POOL_WEB_METRICS='enabled', POOL_WEB_DIAGNOSTICS='enabled', POOL_STRATUM_WORKERS=2,
                       POOL_TLS_DIRECTORY=root/'tls', POOL_TLS_PORT=secure,
                       POOL_IPC_DIRECTORY=ipc,
                       POOL_BITCOIN_RPC_URL=f'http://host.docker.internal:{node.port}',

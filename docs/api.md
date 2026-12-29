@@ -154,7 +154,7 @@ curl -fsS "$base/api/v1/miners/$ADDRESS/history?range=24h&offset=0"
 | `/api/v1/pool` | Process, mining, fee and persistence summary |
 | `/api/v1/high-scores` | Up to ten best accepted shares, one per payout address across protocols |
 | `/api/v1/network` | Latest template, or `null` before first publication |
-| `/api/v1/diagnostics` | Latest broadcast, per-loop counts, rejection reasons, session lifecycle and admission counters |
+| `/api/v1/diagnostics` | [Internal only](operations.md#private-diagnostics). Latest broadcast, per-loop counts, rejection reasons, session lifecycle and admission counters. Returns 404 when disabled |
 | `/api/v1/blocks` | Up to 100 recorded candidates with submission status, newest first. Use `?before=HASH` for older records |
 | `/api/v1/miners/ADDRESS` | Active session totals for one address, plus a page of workers |
 | `/api/v1/miners/ADDRESS/workers` | Worker array only |
@@ -284,8 +284,9 @@ Individual raw shares and header verification are available locally through
 
 ### Delivery measurements
 
-Use `pool.instance`, `pool.stratum_endpoint` and `pool.tls_endpoint` to
-identify the server and the miner-facing TCP and TLS addresses. An empty
+The optional `pool.instance` identifies the server for API clients. The
+dashboard omits this label. Use `pool.stratum_endpoint` and
+`pool.tls_endpoint` for the miner-facing TCP and TLS addresses. An empty
 display address leaves the host and listener port as the fallback. An older
 server may omit `tls_endpoint`. The dashboard only advertises TLS when
 `tls_port` is nonzero. `pool.longpoll_enabled` indicates

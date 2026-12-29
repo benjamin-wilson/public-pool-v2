@@ -74,6 +74,34 @@ async function test() {
           animations: 'disabled',
         });
     }
+    // Use the exact static Pages document against the private fixture. Even
+    // with a reachable origin, bookmarked operator routes stay on Overview.
+    const privateRequests = [];
+    const record = (r) => {
+      if (new URL(r.url()).pathname.includes('diagnostic')) privateRequests.push(r.url());
+    };
+    page.on('request', record);
+    await page.route(url + '/', (route) =>
+      route.fulfill({ path: path.resolve(__dirname, '../web/index.html'), contentType: 'text/html' }),
+    );
+    await page.goto(url + '/#diagnostics');
+    await page.waitForFunction(() => document.querySelector('#cursor').textContent.includes('Peak'));
+    assert.equal(await page.textContent('#status'), 'Online');
+    assert.deepEqual(await page.locator('nav a').allTextContents(), ['Overview', 'Blocks']);
+    assert.equal(await page.locator('#diagnosticsLink, #diagnostic-panel, #instance').count(), 0);
+    assert.equal(await page.getAttribute('#overviewLink', 'aria-current'), 'page');
+    assert.equal(await page.title(), 'Solo mining · Public Pool');
+    await layout('public-overview');
+    await page.click('#blockLink');
+    await page.waitForFunction(() => document.querySelector('#blocks-label').textContent === 'Block history');
+    await page.waitForSelector('#block-rows td');
+    await page.goto(url + '/#/diagnostics');
+    await page.waitForSelector('#dashboard');
+    await page.waitForFunction(() => document.querySelector('#cursor').textContent.includes('Peak'));
+    assert.deepEqual(privateRequests, []);
+    page.off('request', record);
+    await page.unroute(url + '/');
+    await page.goto(url + '/terms');
     await page.goto(url + '/#miner/' + zero);
     await page.waitForFunction(() =>
       document.querySelector('#empty').textContent.includes('assigned difficulty'),
@@ -327,8 +355,8 @@ async function test() {
     await page.goto(url + '/');
     await page.waitForFunction(() => document.querySelector('#cursor').textContent.includes('Peak'));
     assert.equal(await page.textContent('#fee-label'), '0.75% fee');
-    assert.equal(await page.textContent('#instance'), 'Instance · Example pool');
-    assert.match(await page.title(), /Example pool/);
+    assert.equal(await page.locator('#instance').count(), 0);
+    assert.equal(await page.title(), 'Solo mining · Public Pool');
     assert.equal(await page.textContent('#tcp-url'), 'stratum+tcp://public.example.org:3333');
     assert.equal(await page.textContent('#tls-url'), 'stratum+ssl://secure.example.org:4333');
     assert.equal(await page.textContent('#sv2-url'), v2host);

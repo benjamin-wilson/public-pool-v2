@@ -118,10 +118,19 @@ returns HTTP 503. Configure `web.stratum_endpoint`, `web.tls_endpoint` and
 hostname. Keep Stratum on a DNS-only hostname. Moving a shared hostname
 to a web proxy can disconnect miners.
 
-Review [the API data](docs/api.md) before making it public. Keep the
-backend's HTTP port private and restrict the origin to the intended
-API routes. Pages requires no Bitcoin Core, database or signing credentials.
-The native app serves the same dashboard without Cloudflare.
+Pages serves Overview, Blocks and miner lookups. Diagnostics is available
+on the [internal dashboard](docs/operations.md#private-diagnostics) only.
+Keep the backend's HTTP port private. If you publish the origin through
+a tunnel, restrict its path to the public [API routes](docs/api.md) too.
+For a tunnel that matches the URL path using a regular expression, use
+
+```text
+^/api/v1/(pool|network|high-scores|blocks|hashrate|miners/[a-zA-Z0-9]{14,90}(/(workers|hashrate|history))?)$
+```
+
+Verify that `/api/v1/diagnostics`, `/metrics` and `/health/admit` are
+inaccessible on both public hostnames. Pages requires no Bitcoin Core,
+database or signing credentials.
 
 ## Build from source
 

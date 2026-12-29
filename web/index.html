@@ -7,6 +7,7 @@
     <title>Public Pool · Solo mining</title>
     <link rel="icon" href="/logo.svg" />
     <link rel="stylesheet" href="/style.css" />
+    <!-- operator script -->
     <script defer src="/app.js"></script>
     <script defer src="/particles.js"></script>
   </head>
@@ -82,9 +83,7 @@
           <a href="#blocks" id="blockLink"
             ><svg aria-hidden="true"><use href="#i-block" /></svg>Blocks</a
           >
-          <a href="#diagnostics" id="diagnosticsLink"
-            ><svg aria-hidden="true"><use href="#i-pulse" /></svg>Diagnostics</a
-          >
+          <!-- operator link -->
         </nav>
         <div class="tools">
           <div class="health">
@@ -97,7 +96,6 @@
         </div>
       </header>
       <main>
-        <div id="instance" hidden></div>
         <section class="panel hero" id="hero">
           <div class="identity">
             <a class="brand" href="#overview" aria-label="Public Pool home"><img src="/logo.svg" alt="" /></a>
@@ -425,87 +423,7 @@
             </div>
           </div>
         </section>
-        <section id="diagnostic-panel" hidden>
-          <div class="grid">
-            <section class="panel detail">
-              <h2>
-                <svg class="amber" aria-hidden="true"><use href="#i-pulse" /></svg>Job propagation
-              </h2>
-              <p>Time from a prepared template to completed V1 socket writes for the latest job.</p>
-              <dl id="latency"></dl>
-            </section>
-            <section class="panel detail">
-              <h2>
-                <svg class="green" aria-hidden="true"><use href="#i-good" /></svg>Services
-              </h2>
-              <p>Current process and storage status</p>
-              <dl id="services"></dl>
-            </section>
-            <section class="panel detail">
-              <h2>
-                <svg class="amber" aria-hidden="true"><use href="#i-chart" /></svg>Rejected shares
-              </h2>
-              <p>Submissions from authorized V1 workers since startup</p>
-              <dl id="rejections"></dl>
-              <h2 class="secondary">
-                <svg class="blue" aria-hidden="true"><use href="#i-pulse" /></svg>Admission
-              </h2>
-              <p>Application readiness and refused connections</p>
-              <dl id="admission"></dl>
-            </section>
-            <section class="panel detail">
-              <h2>
-                <svg class="blue" aria-hidden="true"><use href="#i-chip" /></svg>Connections
-              </h2>
-              <p>Live sockets across all protocols and V1 session totals since startup</p>
-              <dl id="sessions"></dl>
-            </section>
-            <section class="panel detail" id="login-details" hidden>
-              <h2>
-                <svg class="blue" aria-hidden="true"><use href="#i-chip" /></svg>Failed login attempts
-              </h2>
-              <p>One connection can make several attempts before authorization.</p>
-              <dl id="login-errors"></dl>
-              <h2 class="secondary">
-                <svg class="amber" aria-hidden="true"><use href="#i-pulse" /></svg>Login timeouts
-              </h2>
-              <p>Connection progress at the 15-second deadline</p>
-              <dl id="login-timeouts"></dl>
-            </section>
-            <section class="panel detail" id="share-details" hidden>
-              <h2>
-                <svg class="green" aria-hidden="true"><use href="#i-chart" /></svg>Time to first share
-              </h2>
-              <p>From authorization to the first accepted share per connection</p>
-              <dl id="first-shares"></dl>
-              <h2 class="secondary">
-                <svg class="amber" aria-hidden="true"><use href="#i-pulse" /></svg>Invalid share reasons
-              </h2>
-              <p>Breakdown of the invalid submissions counted above</p>
-              <dl id="invalid-shares"></dl>
-            </section>
-            <section class="panel detail" id="sv2-details" hidden>
-              <h2><svg class="blue" aria-hidden="true"><use href="#i-chip" /></svg>Native Stratum V2</h2>
-              <p>Encrypted connections and local mining channels. Binary relays are counted separately.</p>
-              <dl id="sv2-stats"></dl>
-            </section>
-            <section class="panel detail" id="sv2-reasons" hidden>
-              <h2><svg class="amber" aria-hidden="true"><use href="#i-chart" /></svg>V2 rejected shares</h2>
-              <p id="sv2-reason-note"></p>
-              <dl id="sv2-rejections"></dl>
-              <div id="sv2-invalid-details" hidden>
-                <h2 class="secondary">Invalid V2 submissions</h2>
-                <dl id="sv2-invalid"></dl>
-              </div>
-            </section>
-          </div>
-          <section class="panel detail">
-            <h2>
-              <svg class="blue" aria-hidden="true"><use href="#i-chip" /></svg>Networking workers
-            </h2>
-            <div id="lanes"></div>
-          </section>
-        </section>
+        <!-- operator panel -->
         <footer>
           <span id="build">Public Pool</span>
           <a href="https://github.com/benjamin-wilson/public-pool-v2" target="_blank" rel="noopener noreferrer">Source code</a>

@@ -22,6 +22,7 @@ services:
       POOL_STORAGE_DAILY_DAYS:
       POOL_NETWORK: "${POOL_NETWORK:-mainnet}"
       POOL_WEB_METRICS: "${POOL_WEB_METRICS:-auto}"
+      POOL_WEB_DIAGNOSTICS: "${POOL_WEB_DIAGNOSTICS:-auto}"
       POOL_BITCOIN_RPC_URL: "${POOL_BITCOIN_RPC_URL:-http://host.docker.internal:8332}"
       POOL_BITCOIN_USER: "${POOL_BITCOIN_USER:?set the dedicated Bitcoin RPC username}"
       POOL_BITCOIN_PASSWORD: "${POOL_BITCOIN_PASSWORD:?set the dedicated Bitcoin RPC password}"

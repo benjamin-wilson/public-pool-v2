@@ -1,5 +1,6 @@
 // Exercise the Pages gateway without an Internet connection or a running pool.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { onRequest } from '../functions/api/[[path]].js';
 
@@ -16,7 +17,7 @@ function request(path, upstream = origin, method = 'GET') {
 test('only dashboard reads reach the configured origin', async (t) => {
   const fetch = t.mock.method(globalThis, 'fetch', async () =>
     Response.json({ online: true }, { headers: { 'Set-Cookie': 'private=1' } }));
-  for (const path of ['pool', 'network', 'diagnostics', 'high-scores', 'blocks', 'blocks?before=' + 'a'.repeat(64),
+  for (const path of ['pool', 'network', 'high-scores', 'blocks', 'blocks?before=' + 'a'.repeat(64),
     'hashrate?range=24h', miner, miner + '?offset=0', miner + '/workers?offset=1000000',
     miner + '/hashrate?range=7d', miner + '/history?range=1y&offset=2']) {
     const result = await request(path);
@@ -28,6 +29,24 @@ test('only dashboard reads reach the configured origin', async (t) => {
     assert.equal(url, origin + '/api/v1/' + path);
     assert.equal(options.redirect, 'manual');
     assert.deepEqual(options.headers, { Accept: 'application/json' });
+  }
+});
+
+test('Pages ships no operator view and never forwards diagnostics', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected upstream call'));
+  for (const path of ['diagnostics', 'diagnostics?range=1h', 'miners/../diagnostics']) {
+    const response = await request(path);
+    assert.equal(response.status, 404, path);
+    assert.equal(await response.text(), '{}');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  }
+  for (const path of ['diagnostics/', 'Diagnostics', '%64iagnostics', 'diagnostics.json']) {
+    assert.equal((await request(path)).status, 400, path);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+  for (const filename of ['index.html', 'app.js']) {
+    const contents = await readFile(new URL('../web/' + filename, import.meta.url), 'utf8');
+    assert.doesNotMatch(contents, /diagnostics|diagnostic-panel|Instance · |id="instance"/i, filename);
   }
 });
 

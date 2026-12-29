@@ -29,7 +29,12 @@ fn route(cfg: Config, hub: Hub, token: u64, uri: str, now: u64, ns: u64, uptime:
     -> Response needs { Native } {
     let .Ok(q) = try web_query(uri) else { return Response { code: 400, body: "{}" } }
     let WebQuery { path, range, offset, before } = move q
-    if path == "/" { return Response { mime: "text/html; charset=utf-8", body: HTML } }
+    if path == "/" {
+        return Response { mime: "text/html; charset=utf-8", body: if cfg.diagnostics { OPERATOR_HTML } else { HTML } }
+    }
+    if cfg.diagnostics && path == "/diagnostics.js" {
+        return Response { mime: "text/javascript; charset=utf-8", body: DIAGNOSTICS_JS }
+    }
     if path == "/terms" || path == "/terms.html" { return Response { mime: "text/html; charset=utf-8", body: TERMS } }
     if path == "/qr-code-ln.svg" { return Response { mime: "image/svg+xml", body: DONATE_LN } }
     if path == "/qr-code-onchain.svg" { return Response { mime: "image/svg+xml", body: DONATE_CHAIN } }
@@ -49,7 +54,9 @@ fn route(cfg: Config, hub: Hub, token: u64, uri: str, now: u64, ns: u64, uptime:
     if path == "/metrics" && cfg.metrics {
         return Response { mime: "text/plain; version=0.0.4", body: metrics(cfg,hub,now,uptime) }
     }
-    if path == "/api/v1/diagnostics" { return Response { body: std.json.encode(diagnostics(cfg,hub)) } }
+    if cfg.diagnostics && path == "/api/v1/diagnostics" {
+        return Response { body: std.json.encode(diagnostics(cfg,hub)) }
+    }
     if path == "/api/v1/pool" { return Response { body: std.json.encode(pool_view(cfg,hub,now,uptime)) } }
     if path == "/api/v1/network" { return Response { body: network_view(hub,ns) } }
     if path == "/api/v1/high-scores" {

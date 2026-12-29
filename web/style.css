@@ -220,13 +220,6 @@ nav a[aria-current='page'] {
   font-size: 13px;
   font-weight: 500;
 }
-#instance {
-  margin: 0 0 14px;
-  color: var(--blue);
-  font-size: 14px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
 #network {
   color: var(--sub);
   text-transform: capitalize;

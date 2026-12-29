@@ -105,6 +105,7 @@ def test(root, image):
     dbsecret, admin = secrets.token_hex(24), secrets.token_hex(24)
     settings = root/'test.env'
     options = dict(POOL_PORT=stratum, POOL_WEB_PORT=dashboard, POOL_NETWORK='regtest',
+                   POOL_WEB_DIAGNOSTICS='enabled',
                    POOL_TLS_DIRECTORY=root/'tls', POOL_TLS_PORT=tls,
                    POOL_SV2_KEY=root/'sv2'/'authority.key', POOL_SV2_PORT=sv2,
                    POOL_WEB_SV2_ENDPOINT=f'localhost:{sv2}', POOL_STRATUM_WORKERS=2,

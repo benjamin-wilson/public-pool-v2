@@ -151,7 +151,9 @@ and removes it after the test.
 ## Dashboard
 
 With Node.js and Chrome installed, run a browser against a private live
-regtest instance. The test checks the overview, connection instructions,
+regtest instance. The test checks that public bookmarks to Diagnostics
+open Overview without any operator requests, then exercises the internal
+Diagnostics page. It also checks the overview, connection instructions,
 chart keyboard controls, block history, worker lookup, text escaping,
 background motion and lost history access. It intercepts clipboard writes.
 The motion test counts background draws separately from chart updates. It

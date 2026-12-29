@@ -23,6 +23,7 @@ struct Config {
     key: str = ""
     web: str = "127.0.0.1:8080"
     metrics: bool = false
+    diagnostics: bool = false
     instance: str = ""
     stratum_endpoint: str = ""
     tls_endpoint: str = ""
@@ -89,8 +90,9 @@ listen = "127.0.0.1:8080"
 # stratum_endpoint = "pool.example.org:3333"
 # tls_endpoint = "pool.example.org:4333"
 # sv2_endpoint = "pool.example.org:34254"
-# auto exposes /metrics only when the listener binds to a loopback IP.
+# auto enables each operator feature only on a loopback listener.
 # metrics = "auto"  # auto, enabled or disabled
+# diagnostics = "auto"  # auto, enabled or disabled
 
 [storage]
 path = "pool.sqlite3"
@@ -173,6 +175,15 @@ priv fn setting(mut opts: Map<str,str>, key: str, fallback: str) -> str needs { 
     let v = std.sys.Env.var("POOL_$name") ?? file ?? fallback.clone()
     if !plain_text(v,4096) { fail Invalid { message: "Invalid or oversized value for $key" } }
     v
+}
+
+priv fn operator_feature(mut opts: Map<str,str>, key: str, web: str) -> bool needs { std.sys.Env } fails { Invalid } {
+    match setting(mut opts, key, "auto")? {
+        "auto" => web.starts_with("127.") || web.starts_with("[::1]:"),
+        "enabled" => true,
+        "disabled" => false,
+        _ => fail Invalid { message: "Expected auto, enabled or disabled for $key" }
+    }
 }
 
 priv fn number(mut opts: Map<str,str>, key: str, fallback: u64, min: u64, max: u64) -> u64 needs { std.sys.Env } fails { Invalid } {
@@ -290,12 +301,8 @@ fn config(text: str, override_profile: str, cores: u64) -> Config needs { std.sy
     if tls_endpoint != "" && tls_listen == "" {
         fail Invalid { message: "Set stratum.tls_listen before advertising web.tls_endpoint" }
     }
-    let metrics = match setting(mut settings, "web.metrics", "auto")? {
-        "auto" => web.starts_with("127.") || web.starts_with("[::1]:"),
-        "enabled" => true,
-        "disabled" => false,
-        _ => fail Invalid { message: "Expected auto, enabled or disabled for web.metrics" }
-    }
+    let metrics = operator_feature(mut settings, "web.metrics", web)?
+    let diagnostics = operator_feature(mut settings, "web.diagnostics", web)?
     if tls_listen != "" && (cert.is_empty() || key.is_empty()) {
         fail Invalid { message: "TLS requires a certificate and private key" }
     }
@@ -342,10 +349,28 @@ fn config(text: str, override_profile: str, cores: u64) -> Config needs { std.sy
     let hour_days = number(mut settings, "storage.hour_days", if server { 730 } else { 365 }, if server { 3 } else { 1 }, 36500)?
     let daily_days = number(mut settings, "storage.daily_days", 0, 0, 36500)?
     if settings.len() > 0 { fail Invalid { message: "Unknown option ${settings.keys_view()[0]}" } }
-    Config { server, network, rpc, auth, cookie, zmq, longpoll_enabled, ipc, listen, binary_upstream, tls_listen, cert, key, web, metrics, instance, stratum_endpoint, tls_endpoint, workers,
+    Config { server, network, rpc, auth, cookie, zmq, longpoll_enabled, ipc, listen, binary_upstream, tls_listen, cert, key, web, metrics, diagnostics, instance, stratum_endpoint, tls_endpoint, workers,
         sv2_listen, sv2_key, sv2_endpoint, sv2_limit,
         limit, initial, minimum, share_seconds, adaptive_suggestions, idle_seconds, fee: Fee { bps, script }, fee_address, database, postgres,
         raw_days, minute_days, ten_days, hour_days, daily_days }
+}
+
+test "diagnostics are private by default and independent of metrics" {
+    provide { std.sys.Env.Empty, Native } {
+        let port = "127.0.0.1:8080"
+        let setting = "# diagnostics = \"auto\""
+        assert config(SAMPLE,"",1)?.diagnostics
+        assert config(SAMPLE.replace(port,"[::1]:8080"),"",1)?.diagnostics
+        for host in ["0.0.0.0:8080","[::]:8080","192.168.1.10:8080"] {
+            let external = SAMPLE.replace(port,host)
+            assert !config(external,"",1)?.diagnostics
+            let private = config(external.replace(setting,"diagnostics = \"enabled\""),"",1)?
+            assert private.diagnostics && !private.metrics
+        }
+        let off = config(SAMPLE.replace(setting,"diagnostics = \"disabled\""),"",1)?
+        assert !off.diagnostics && off.metrics
+        assert (try config(SAMPLE.replace(setting,"diagnostics = \"unknown\""),"",1)).is_err()
+    }
 }
 
 test "sample settings, explicit server dependencies and invalid fee" {

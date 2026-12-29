@@ -52,11 +52,12 @@ request so Core can rotate it during restarts.
 | `operator.fee_basis_points` | 0, range 0–9,999 |
 | `operator.address` | Required valid address on this chain if the fee is positive |
 | `web.listen` | `"127.0.0.1:8080"` |
-| `web.instance` | Optional short name for this dashboard, up to 32 characters |
+| `web.instance` | Optional server name returned by the pool API, up to 32 characters |
 | `web.stratum_endpoint` | Optional miner-facing host and port for display. Does not change the listener |
 | `web.tls_endpoint` | Optional miner-facing TLS host and port, e.g. `secure.example.org:4333`. Requires a TLS listener. Use a hostname covered by the certificate |
 | `web.sv2_endpoint` | Optional public SV2 host and port for the dashboard. Requires a native SV2 listener |
 | `web.metrics` | `"auto"` for loopback, `"enabled"` or `"disabled"` |
+| `web.diagnostics` | `"auto"` for loopback, `"enabled"` or `"disabled"` |
 | `storage.path` | `"pool.sqlite3"` for standalone data or server recovery journal |
 | `storage.postgres` | Required in server mode, [libpq connection string](https://www.postgresql.org/docs/16/libpq-connect.html) |
 | `storage.*_days` | See [retention](#retention-and-capacity) |
@@ -84,6 +85,20 @@ the miner's login address. For a 0.5% fee set `fee_basis_points = 50` and
 to whole satoshis. The miner receives the remainder. Confirm both outputs by
 decoding a private test block. There is no second transfer or payout queue.
 Shares only measure work and do not create a claim on another miner's block.
+
+### Private diagnostics
+
+On the default loopback listener, open `http://127.0.0.1:8080/#diagnostics`
+locally or through an SSH port forward. The native server uses the
+configured bind address to decide whether to serve the Diagnostics tab,
+its script and `/api/v1/diagnostics`. By default they are available on
+IPv4 loopback and `[::1]`. Other bindings omit the tab and return HTTP 404
+for its script and API. Set `web.diagnostics = "disabled"` to disable them
+even on loopback. Metrics has a separate setting.
+
+There is no login on this listener. A proxy can make loopback services
+public. Restrict the proxy to the [public paths](../README.md#host-the-dashboard-on-cloudflare-pages)
+and keep the operator UI and API on a trusted network.
 
 ### TLS
 
@@ -237,8 +252,10 @@ docker compose -f compose.yaml -f compose.server.yaml ps
 
 - Set `POOL_BIND` to a private host address for LAN miners. The dashboard
   port always publishes to host loopback. Inside the container the web
-  listener binds all interfaces, so `auto` disables metrics. Explicitly set
-  `POOL_WEB_METRICS=enabled` when the container network is also trusted.
+  listener binds all interfaces, so `auto` disables diagnostics and metrics.
+  On a trusted container network with private access to the dashboard,
+  set `POOL_WEB_DIAGNOSTICS=enabled` for the operator view or
+  `POOL_WEB_METRICS=enabled` for metrics.
 - For encrypted mining append `-f compose.tls.yaml` after the selected files,
   including `-f compose.yaml`. Set `POOL_TLS_DIRECTORY` to an absolute directory
   containing just `fullchain.pem` and `privkey.pem` readable by the service.

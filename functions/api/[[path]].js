@@ -15,7 +15,7 @@ function allowed(path, query) {
     params = miner[1] === 'history' ? ['range', 'offset'] : [miner[1] === 'hashrate' ? 'range' : 'offset'];
   } else if (route === 'blocks') params = ['before'];
   else if (route === 'hashrate') params = ['range'];
-  else if (['pool', 'network', 'high-scores', 'diagnostics'].includes(route)) params = [];
+  else if (['pool', 'network', 'high-scores'].includes(route)) params = [];
   else return false;
   if (!query) return true;
   const remaining = new Set(params);
@@ -43,6 +43,7 @@ function reply(status, body = '{}') {
 export async function onRequest({ request, env }) {
   if (request.method !== 'GET') return reply(405);
   const url = new URL(request.url);
+  if (url.pathname === prefix + 'diagnostics') return reply(404);
   if (!allowed(url.pathname, url.search)) return reply(400);
 
   // The upstream comes only from project configuration. Never forward browser

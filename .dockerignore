@@ -6,6 +6,9 @@
 !package.blood
 !package.lock
 !src/**/*.blood
+!src/web/diagnostics/link.html
+!src/web/diagnostics/panel.html
+!src/web/diagnostics/diagnostics.js
 src/web/assets.blood
 !native/bridge.c
 !native/core_ipc.cpp
