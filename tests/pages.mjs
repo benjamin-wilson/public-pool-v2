@@ -1,5 +1,6 @@
 // Exercise the Pages gateway without an Internet connection or a running pool.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { onRequest } from '../functions/api/[[path]].js';
@@ -7,6 +8,18 @@ import { onRequest } from '../functions/api/[[path]].js';
 const origin = 'https://api.example.org';
 const base = 'https://dashboard.example.org/api/v1/';
 const miner = 'miners/' + 'a'.repeat(42);
+
+test('public HTML requests the matching version of every script and stylesheet', async () => {
+  for (const page of ['index.html', 'terms.html']) {
+    const html = await readFile(new URL('../web/' + page, import.meta.url), 'utf8');
+    for (const file of page === 'index.html' ? ['app.js', 'particles.js', 'style.css'] : ['style.css']) {
+      const contents = await readFile(new URL('../web/' + file, import.meta.url));
+      const version = createHash('sha256').update(contents).digest('hex').slice(0, 8);
+      assert.ok(html.includes(`"/${file}?v=${version}"`), 'Run python3 scripts/embed.py --update-versions');
+    }
+  }
+});
+
 function request(path, upstream = origin, method = 'GET') {
   return onRequest({
     request: new Request(base + path, { method, headers: { Cookie: 'local=1', Authorization: 'test' } }),

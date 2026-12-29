@@ -69,6 +69,11 @@ fn web_query(uri: str) -> WebQuery fails { Malformed } {
     let path = fields[0]
     let q = WebQuery { path: path.clone() }
     if fields.len() == 1 { return q }
+    // The static site and embedded UI share content-versioned asset URLs.
+    if (path == "/app.js" || path == "/particles.js" || path == "/style.css") && fields[1].starts_with("v=") {
+        let _ = parse_word(fields[1][2..fields[1].len()])?
+        return q
+    }
     let miner = path.starts_with("/api/v1/miners/")
     let history = miner && path.ends_with("/history")
     let allow_range = history || path == "/api/v1/hashrate" || (miner && path.ends_with("/hashrate"))
@@ -92,6 +97,11 @@ fn web_query(uri: str) -> WebQuery fails { Malformed } {
 }
 
 test "one bounded GET with unambiguous headers" {
+    assert web_query("/app.js?v=1234abcd")?.path == "/app.js"
+    for bad in ["/app.js?v=", "/app.js?v=zzzzzzzz", "/style.css?v=12345678&v=01234567",
+                "/particles.js?v=123456789", "/api/v1/pool?v=12345678"] {
+        assert (try web_query(bad)).is_err()
+    }
     assert request_target("GET /a HTTP/1.0\r\n\r\n")? == "/a"
     assert request_target("GET / HTTP/1.1\r\nHost: [::1]:8080\r\nContent-Length: 0\r\n\r\n")? == "/"
     for req in ["GET / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nHost: local\r\nHost: other\r\n\r\n",

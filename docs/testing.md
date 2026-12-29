@@ -150,6 +150,11 @@ and removes it after the test.
 
 ## Dashboard
 
+After editing the public scripts or stylesheet, run
+`python3 scripts/embed.py --update-versions` and commit the updated HTML.
+The versioned URLs let returning visitors load the matching assets.
+`node --test tests/pages.mjs` checks the versions and public API routes.
+
 With Node.js and Chrome installed, run a browser against a private live
 regtest instance. The test checks that public bookmarks to Diagnostics
 open Overview without any operator requests, then exercises the internal
