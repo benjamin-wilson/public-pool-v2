@@ -1,5 +1,11 @@
 # Miner protocol and HTTP API
 
+The native API includes diagnostic counts for operators. The public
+dashboard, Pages gateway and [regional reader](federation.md) omit
+rejected and stale share counts. Protect direct access to the native
+origin separately. The reader supports an additional `region` parameter
+on miner routes.
+
 Both profiles serve Stratum V1, optional [native Stratum V2](sv2.md) and
 the same read-only HTTP interface. The dashboard is at `/` and the Terms
 of Service are at `/terms`. The default endpoints
@@ -157,6 +163,8 @@ curl -fsS "$base/api/v1/miners/$ADDRESS/history?range=24h&offset=0"
 | `/api/v1/pool` | Process, mining, fee and persistence summary |
 | `/api/v1/high-scores` | Up to ten best accepted shares, one per payout address across protocols |
 | `/api/v1/network` | Latest template, or `null` before first publication |
+| `/api/v1/federation` | Opt-in [local solo snapshot](federation.md#regional-feed), cached every five seconds |
+| `/api/v1/federation/scores` | Optional authenticated ranking input for an operator's reader. Never forwarded by Pages |
 | `/api/v1/diagnostics` | [Internal only](operations.md#private-diagnostics). Latest broadcast, per-loop counts, rejection reasons, session lifecycle and admission counters. Returns 404 when disabled |
 | `/api/v1/blocks` | Up to 100 recorded candidates with submission status, newest first. Use `?before=HASH` for older records |
 | `/api/v1/miners/ADDRESS` | Active session totals for one address, plus a page of workers |
@@ -277,6 +285,35 @@ and `status`. Possible statuses include `submitting`, `unknown`, `accepted`,
 change status after reconciliation. Verify confirmation with your own node.
 To continue from a full page, pass the last entry's complete hash as `before`.
 The next page excludes that block. An unknown cursor returns an empty array.
+
+### Solo dashboard estimates
+
+The overview computes two estimates from the existing pool, network,
+block and hashrate reads. They cover the whole solo pool, independent of
+the visible chart range, legend or miner searches.
+
+* **Work since block** sums credited difficulty for completed intervals
+  after the latest accepted solo block. A pending or orphaned candidate
+  leaves the previous win in effect. The dashboard recovers each interval's
+  work as `hashes_per_second × span / 2³²` using the original history values.
+  The interval containing the win and the current open interval are excluded.
+  The percentage compares that work with current network difficulty. It can
+  exceed 100%. Difficulty changes during a round affect this comparison.
+* **Recorded work** replaces that figure when an earlier win, missing
+  intervals or a retention limit prevents full coverage. The note gives
+  the first included interval in local time. With no known win the dashboard
+  uses the available 24-hour history. The display is an estimate from
+  saved summaries and has no role in validating shares or paying miners.
+* **Avg. block interval** divides `difficulty × 2³²` by the mean pool rate
+  over six completed ten-minute intervals. Missing samples or zero speed
+  leave this estimate blank. At a fixed difficulty each new hash has the
+  same chance of finding a block regardless of past work.
+
+For rounds older than the 24-hour chart, the browser can request one older
+range and cache it for up to 30 minutes. The 30-day hourly series joins
+the ten-minute data on a whole hour. Longer rounds use up to one year of
+daily data joined at UTC midnight. The overview uses each interval once.
+No extra historical reads are needed on individual miner pages.
 
 ### Chart format
 

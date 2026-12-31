@@ -1,0 +1,157 @@
+namespace public_pool
+
+// This endpoint exports one site's public solo totals. An operator chooses a
+// stable identifier independently of the display name or the network address.
+fn federation_id(value: str) -> bool {
+    if value.is_empty() || value == "all" || value.len() > 32 || value.starts_with("-") || value.ends_with("-") { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return false }
+    }
+    true
+}
+
+// Owned by the statistics task. One extra slot keeps the in-progress five
+// seconds from overwriting a trailing interval. An older event cannot evict
+// newer work. Most buckets fit in u64, including the scaling by 1,000,000.
+struct FederationBin {
+    start: u64 = 0
+    accepted: u64 = 0
+    small: u64 = 0
+    extra: std.bigint.BigInt = std.bigint.BigInt.zero()
+}
+
+struct FederationSampler {
+    bins: Vec<FederationBin> = []
+    started_at: u64 = 0
+    boot_id: str = ""
+    last_end: u64 = 0
+    valid: bool = true
+}
+
+fn new_federation(start: u64, seed: u64) -> FederationSampler {
+    // A separate public identifier has no relationship to session IDs,
+    // extra nonces, the mining run ID or any operator key.
+    if seed == 0 { return FederationSampler {} }
+    let id = std.bytes.Bytes.new()
+    id.push_u64_be(seed)
+    let f = FederationSampler { started_at: start, boot_id: std.enc.hex_str(id) }
+    for _ in 0..73 { f.bins.push(FederationBin {}) }
+    f
+}
+
+fn FederationSampler.credit(mut f: FederationSampler, sec: u64, micro: str) {
+    if f.bins.is_empty() { return }
+    let i = (sec/5)%73
+    let start = sec-sec%5
+    if f.bins[i].start > start { return }
+    if f.bins[i].start < start { f.bins[i] = FederationBin { start } }
+    f.bins[i].accepted += 1
+    // A network solution below the assigned share threshold can earn zero.
+    if micro == "0" { return }
+    if (try bounded_uint(micro,std.u64.MAX)) is .Ok(n) {
+        if n <= std.u64.MAX-f.bins[i].small {
+            f.bins[i].small += n
+            return
+        }
+    }
+    if !valid_micro(micro) { f.valid = false; return }
+    let .Ok(wide) = try std.bigint.BigInt.parse(micro) else { f.valid = false; return }
+    f.bins[i].extra = f.bins[i].extra.add(wide)
+}
+
+@derive(std.Json)
+struct FederationWindow {
+    seconds: u64
+    credited_micro: str
+    accepted: u64
+    complete: bool
+}
+
+fn FederationSampler.window(f: FederationSampler, end: u64, seconds: u64, ok: bool) -> FederationWindow {
+    let total = std.bigint.BigInt.zero()
+    let accepted = 0u64
+    for b in f.bins {
+        if b.accepted == 0 || b.start >= end || end-b.start > seconds { continue }
+        total = total.add(std.bigint.BigInt.from_u64(b.small)).add(b.extra)
+        accepted += b.accepted
+    }
+    FederationWindow { seconds, credited_micro: total.to_str(), accepted,
+        complete: ok && f.valid && end >= seconds && f.started_at < end-seconds }
+}
+
+@derive(std.Json)
+struct FederationTotals { accepted: str }
+
+@derive(std.Json)
+struct FederationSnapshot {
+    schema_version: u64 = 1
+    scope: str = "local-solo"
+    site_id: str
+    network: str
+    fee_bps: u64
+    boot_id: str
+    started_at: u64
+    sample_end: u64
+    observed_at: u64
+    online: bool
+    local_ok: bool
+    storage_ok: bool
+    stats_ok: bool
+    job_height: u64
+    prevhash: str
+    connected: u64
+    active_workers: u64
+    active_worker_window_seconds: u64 = WORKER_WINDOW
+    best: f64
+    run_totals: FederationTotals
+    windows: Vec<FederationWindow>
+}
+
+struct FederationPage { observed_at: u64 = 0, body: str = "" }
+
+// Close on UTC multiples of five with a one-second grace period for queued
+// credits. Freeze the answer until the next tick, even with zero HTTP traffic.
+fn FederationSampler.publish(mut f: FederationSampler, cfg: Config, hub: Hub, now: u64) {
+    if now == 0 || f.bins.is_empty() { return }
+    let end = (now-1)/5*5
+    if end <= f.started_at || end <= f.last_end { return }
+    f.last_end = end
+    let ok = f.valid && hub.missed.load(.Relaxed) == 0 && hub.events.len() < EVENT_WATERMARK
+    let (height,prev) = hub.archive.with { mut a =>
+        if a.items.is_empty() { return (0u64,"".clone()) }
+        let work = a.items[a.items.len()-1].work
+        (work.height,std.enc.hex_32(reversed(work.prev)))
+    }
+    let saved = hub.high_scores.with { mut scores =>
+        if scores.rows.is_empty() { 0.0f64 } else { scores.rows[0].best }
+    }
+    let (connected,active,accepted,best) = hub.live.with { mut l =>
+        (l.sessions.len(), l.workers.count(now), l.pool.accepted, std.num.max(saved,l.pool.best))
+    }
+    let local_ok = hub.local_ok.load(.Acquire)
+    let data = FederationSnapshot {
+        site_id: cfg.federation_site_id.clone(), network: cfg.network.clone(), fee_bps: cfg.fee.bps,
+        boot_id: f.boot_id.clone(), started_at: f.started_at, sample_end: end, observed_at: now,
+        online: hub.online.load(.Acquire), stats_ok: ok, job_height: height, prevhash: prev,
+        local_ok, storage_ok: local_ok && (!cfg.server || hub.pg_ok.load(.Acquire)),
+        connected, active_workers: active, best,
+        run_totals: FederationTotals { accepted: "$accepted" },
+        windows: [f.window(end,60,ok),f.window(end,300+end%60,ok)]
+    }
+    let body = std.json.encode(data)
+    hub.federation.with { mut page =>
+        page.observed_at = now
+        page.body = body.clone()
+    }
+}
+
+fn federation_response(cfg: Config, hub: Hub, now: u64) -> Response {
+    if cfg.federation_site_id.is_empty() { return Response { code: 404, body: "{}" } }
+    hub.federation.with { mut page =>
+        if page.body.is_empty() || now < page.observed_at || now-page.observed_at >= 15 {
+            return unavailable()
+        }
+        Response { body: page.body.clone() }
+    }
+}

@@ -201,13 +201,20 @@ fn Live.apply(mut live: Live, event: Event) {
     }
 }
 
-fn statistics(hub: Hub, workers: u64) needs { Native } {
+fn statistics(hub: Hub, cfg: Config) needs { Native, std.sys.Clock } {
+    let federation = if cfg.federation_site_id.is_empty() { FederationSampler {} }
+        else { new_federation(wall_seconds(),Native.random()) }
+    let enabled = !federation.bins.is_empty()
     while true {
-        let finished = Native.stopping() != 0 && hub.workers_done.load(.Acquire) == workers
+        if enabled { federation.publish(cfg,hub,wall_seconds()) }
+        let finished = Native.stopping() != 0 && hub.workers_done.load(.Acquire) == cfg.workers
         let item = if finished { hub.events.try_recv().ok() } else { hub.events.recv_timeout(50000000).ok() }
         let .Some(e) = move item else {
             if finished { break }
             continue
+        }
+        if enabled && e is .Accepted(share) {
+            federation.credit(share.at_us/1000000,share.credited.text)
         }
         hub.live.with { mut live => live.apply(e) }
     }

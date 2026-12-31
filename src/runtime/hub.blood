@@ -147,6 +147,7 @@ linear struct Hub {
     events: std.sync.Channel<Event>
     blocks: std.sync.Channel<BlockUpdate>
     recent_blocks: Mutex<str>
+    federation: Mutex<FederationPage>
     high_scores: Mutex<HighScores>
     live: Mutex<Live>
     persist: std.sync.Channel<Event>
@@ -192,6 +193,7 @@ fn create_hub(count: u64, seed: u64) -> Hub {
         ipc_online: Atomic.new(false), ipc_notifications: Atomic.new(0u64),
         events: std.sync.Channel.new<Event>(1201024), blocks: std.sync.Channel.new<BlockUpdate>(BLOCK_UPDATES),
         recent_blocks: Mutex.new(""),
+        federation: Mutex.new(FederationPage {}),
         high_scores: Mutex.new(HighScores {}),
         live: Mutex.new(Live {}), persist: std.sync.Channel.new<Event>(51024),
         writer_done: Atomic.new(false), stats_done: Atomic.new(false), submit_done: Atomic.new(false), recovery_done: Atomic.new(false),
@@ -209,7 +211,7 @@ fn dispatch_error(hub: Hub) {
 
 fn close_hub(move hub: Hub) needs { std.sys.Net } {
     let Hub { lanes, archive, candidates, hints, events, blocks, live, persist,
-        history_queries, history_answers, web_waker, recent_blocks, high_scores, .. } = move hub
+        history_queries, history_answers, web_waker, recent_blocks, federation, high_scores, .. } = move hub
     std.sync.Channel.release(move history_queries)
     std.sync.Channel.release(move history_answers)
     let web = Mutex.into_inner(move web_waker)
@@ -227,6 +229,7 @@ fn close_hub(move hub: Hub) needs { std.sys.Net } {
     }
     let _ = Mutex.into_inner(move archive)
     let _ = Mutex.into_inner(move recent_blocks)
+    let _ = Mutex.into_inner(move federation)
     let _ = Mutex.into_inner(move high_scores)
     std.sync.Channel.release(move hints)
     std.sync.Channel.release(move events)

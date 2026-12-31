@@ -25,6 +25,8 @@ struct Config {
     metrics: bool = false
     diagnostics: bool = false
     instance: str = ""
+    federation_site_id: str = ""
+    federation_score_token: str = ""
     stratum_endpoint: str = ""
     tls_endpoint: str = ""
     workers: u64 = 1
@@ -90,6 +92,7 @@ fee_basis_points = 0
 listen = "127.0.0.1:8080"
 # Optional public display values for a pool behind a proxy.
 # instance = "Solo trial"
+# federation_site_id = "us-01"  # unique public solo site ID, disabled when omitted
 # stratum_endpoint = "pool.example.org:3333"
 # tls_endpoint = "pool.example.org:4333"
 # sv2_endpoint = "pool.example.org:34254"
@@ -293,6 +296,16 @@ fn config(text: str, override_profile: str, cores: u64) -> Config needs { std.sy
     let cert = setting(mut settings, "stratum.certificate", "")?
     let key = setting(mut settings, "stratum.private_key", "")?
     let web = setting(mut settings, "web.listen", "127.0.0.1:8080")?
+    let federation_site_id = setting(mut settings, "web.federation_site_id", "")?
+    if federation_site_id != "" && !federation_id(federation_site_id) {
+        fail Invalid { message: "web.federation_site_id requires 1-32 lowercase letters or digits with optional internal hyphens. The name all is reserved" }
+    }
+    // This optional reader credential is never included in the sample config.
+    let federation_score_token = setting(mut settings,"web.federation_score_token","")?
+    if federation_score_token != "" && (federation_site_id == "" || federation_score_token.len() != 64 ||
+            std.bytes.ByteSet.of("0123456789abcdef").find_first_not(federation_score_token,0).is_some()) {
+        fail Invalid { message: "The federation score reader needs a site ID and 64 lowercase hexadecimal characters" }
+    }
     let instance = setting(mut settings, "web.instance", "")?
     if instance != "" && (instance != instance.trim() || !ascii_name(instance.replace(" ","-"),32)) {
         fail Invalid { message: "Use a short instance name with letters, numbers, spaces, dots, dashes or underscores" }
@@ -361,7 +374,7 @@ fn config(text: str, override_profile: str, cores: u64) -> Config needs { std.sy
     let hour_days = number(mut settings, "storage.hour_days", if server { 730 } else { 365 }, if server { 3 } else { 1 }, 36500)?
     let daily_days = number(mut settings, "storage.daily_days", 0, 0, 36500)?
     if settings.len() > 0 { fail Invalid { message: "Unknown option ${settings.keys_view()[0]}" } }
-    Config { server, network, rpc, auth, cookie, zmq, longpoll_enabled, ipc, listen, binary_upstream, tls_listen, cert, key, web, metrics, diagnostics, instance, stratum_endpoint, tls_endpoint, workers,
+    Config { server, network, rpc, auth, cookie, zmq, longpoll_enabled, ipc, listen, binary_upstream, tls_listen, cert, key, web, metrics, diagnostics, instance, federation_site_id, federation_score_token, stratum_endpoint, tls_endpoint, workers,
         sv2_listen, sv2_key, sv2_endpoint, sv2_limit,
         limit, initial, minimum, share_seconds, adaptive_suggestions, idle_seconds, tcp_user_timeout_seconds,
         fee: Fee { bps, script }, fee_address, database, postgres,

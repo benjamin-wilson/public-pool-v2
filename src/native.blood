@@ -45,6 +45,7 @@ shareable extern service Native {
     fn ipc_open(path: [u8]) -> u64 = "pp_ipc_open"
     fn ipc_wait(handle: u64, mut hash: [u8]) -> i32 = "pp_ipc_wait"
     fn ipc_close(handle: u64) = "pp_ipc_close"
+    fn constant_equal(a: [u8], b: [u8]) -> i32 = "pp_constant_equal"
     fn sha256d(data: [u8], mut out: [u8]) -> i32 = "pp_sha256d"
 }
 

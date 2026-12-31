@@ -64,6 +64,7 @@ regtest: build
 	python3 tests/regtest.py --zmq
 
 integration: regtest
+	python3 tests/federation.py
 	python3 tests/regtest.py
 	python3 tests/hardening.py
 	python3 tests/admission.py
@@ -85,6 +86,14 @@ endif
 ifeq ($(IPC),1)
 	python3 tests/ipc.py
 endif
+
+.PHONY: regions-test regions-browser-test
+regions-test: build
+	node --test tests/pages.mjs tests/regions.mjs
+	python3 tests/federation.py --reader
+
+regions-browser-test: assets
+	NODE_PATH="$(CURDIR)/.tools/node_modules" node tests/regions-dashboard.cjs
 
 dashboard-test: build
 	NODE_PATH="$(CURDIR)/.tools/node_modules" python3 tests/dashboard.py

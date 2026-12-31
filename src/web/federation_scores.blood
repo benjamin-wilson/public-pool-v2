@@ -1,0 +1,60 @@
+namespace public_pool
+
+// Only a separate reader can correlate the same winning address at two
+// sites. These fields must never be forwarded to the public scoreboard.
+@derive(std.Json)
+struct RegionalScore {
+    identity: str
+    digest: str
+    best: f64
+    difficulty_micro: str
+    device: str
+    at: u64
+}
+
+@derive(std.Json)
+struct RegionalScores {
+    schema_version: u64 = 1
+    scope: str = "local-solo"
+    site_id: str
+    network: str
+    rows: Vec<RegionalScore> = []
+}
+
+// request_target has already enforced a single bounded header-only GET.
+// Reject duplicate credentials even when the two values match.
+priv fn score_reader(request: str, token: str) -> bool needs { Native } {
+    if token.len() != 64 { return false }
+    let found = false
+    for line in request.split("\r\n") {
+        let .Ok(at) = try line.find(":") else { continue }
+        if std.text.ascii_lower_str(line[0..at].clone()) != "authorization" { continue }
+        if found { return false }
+        let value = line[at+1..line.len()].trim()
+        if value.len() != 71 || !value.starts_with("Bearer ") ||
+                Native.constant_equal(value[7..71],token) != 1 { return false }
+        found = true
+    }
+    found
+}
+
+fn federation_scores(cfg: Config, hub: Hub, request: str) -> Response needs { Native } {
+    if cfg.federation_site_id == "" || !score_reader(request,cfg.federation_score_token) {
+        return Response { code: 404, body: "{}" }
+    }
+    if !hub.local_ok.load(.Acquire) { return unavailable() }
+    let data = RegionalScores { site_id: cfg.federation_site_id.clone(), network: cfg.network.clone() }
+    let winners = hub.high_scores.with { mut board => board.rows.clone() }
+    for row in winners {
+        // The board canonicalizes Bech32 while preserving Base58 case. The
+        // resulting lookup tag is pseudonymous, so access remains restricted.
+        let label = "public-pool/solo/score/v1/${cfg.network}/${row.address}"
+        let id = [0u8;32]
+        if Native.sha256d(label,mut id) != 1 { return unavailable() }
+        let exact = ""
+        if (try parse_hash(row.hash)) is .Ok(digest) { exact = measured_micro(reversed(digest)) ?? "" }
+        data.rows.push(RegionalScore { identity: std.enc.hex_32(id), digest: row.hash.clone(),
+            best: row.best, difficulty_micro: exact, device: row.device.clone(), at: row.at })
+    }
+    Response { body: std.json.encode(data) }
+}

@@ -1,0 +1,3 @@
+site_id,region,network,stratum_ip,stats_origin,include_stats
+us-01,US,mainnet,192.0.2.10,https://us-api.example.org,1
+de-01,EU,mainnet,198.51.100.20,https://eu-api.example.org,0

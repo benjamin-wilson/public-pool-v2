@@ -46,7 +46,7 @@ fn run(cfg: Config, authority: u64) -> u8 needs { Native, std.sys.Fs, std.sys.St
         }
         else if i == cfg.workers+1 { coordinator(cfg, hub) }
         else if i == cfg.workers+2 { submitter(cfg, hub) }
-        else if i == cfg.workers+3 { statistics(hub, cfg.workers) }
+        else if i == cfg.workers+3 { statistics(hub, cfg) }
         else if i == cfg.workers+4 { local_writer(cfg, hub) }
         else if i == cfg.workers+5 {
             try { web_server(cfg,hub)? } catch {

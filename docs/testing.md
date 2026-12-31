@@ -13,6 +13,32 @@ Bitcoin Core processes with temporary data directories or loopback fixtures.
 No production credentials, funds, mining hardware or public Stratum services
 are required. Never point a test at an existing node or database.
 
+## Regional solo reporting
+
+The core integration target also runs `python3 tests/federation.py`.
+Two temporary pools on a fresh loopback regtest chain prove three full
+solo payouts to one address. The test checks startup, reader authorization,
+window alignment, saved best difficulty and a process restart.
+
+For the optional reader, use Node.js 24 and the regular build prerequisites.
+
+```sh
+make regions-test
+make regions-browser-test
+python3 tests/federation.py --reader --docker
+```
+
+The first command exercises the Pages gateway, reader and two live local
+pools. The browser test uses the same Chrome and Playwright setup as
+`dashboard-test`. Run `node tests/regions-dashboard.cjs webkit` or
+`firefox` with `NODE_PATH` pointing to that installation for the other
+engines. The browser tests inspect the gradient pixels at 2× scale, gaps
+and isolated points. They also verify the one-hour estimate, the boundary
+between older and recent work, imported wins, an orphaned candidate,
+partial coverage and the separate miner view. The Docker option needs the server suite's Python dependencies
+and creates two independent, disposable TimescaleDB containers. It never
+uses an operator database or regional source table.
+
 ## Core suite
 
 ```sh

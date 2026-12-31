@@ -1,0 +1,121 @@
+namespace public_pool
+
+test "federation is opt-in with a short, public, hostname-independent identifier" {
+    provide { std.sys.Env.Empty,Native } {
+        assert config(SAMPLE,"",2)?.federation_site_id == ""
+        let cfg = config(SAMPLE.replace("# federation_site_id =", "federation_site_id ="),"",2)?
+        assert cfg.federation_site_id == "us-01"
+        assert federation_id("0") && federation_id("01234567890123456789012345678901")
+        for bad in ["US", "all", "us.de", "../pool", "a:b", "-us", "us-", " hello", "1 2", "å",
+                    "us_01", "x?url", "012345678901234567890123456789012"] {
+            assert (try config("bitcoin.cookie_file='test'\nweb.federation_site_id='$bad'","",1)).is_err()
+        }
+        assert web_query("/api/v1/federation")?.path == "/api/v1/federation"
+        for suffix in ["?", "?site=foo", "?offset=0", "?range=1h", "?before=00", "?url=foo"] {
+            assert (try web_query("/api/v1/federation$suffix")).is_err()
+        }
+    }
+}
+
+test "federation sums wide and narrow credits exactly and counts zero-credit candidates" {
+    let f = new_federation(1,17)
+    f.credit(609, "18446744073709551615")
+    f.credit(608, "1")
+    f.credit(608, "0")
+    f.credit(609, "50000000000000000000000000")
+    f.credit(610, "1")
+    f.credit(611, MAX_MICRO)
+    f.credit(619, MAX_MICRO)
+    let w = f.window(620,60,true)
+    assert w.complete && w.accepted == 7
+    assert w.credited_micro == "53919070582022618986312952689447982672021797477198328190722290267629551617"
+    assert f.window(620,320,true).credited_micro == w.credited_micro
+    f.credit(619, "invalid")
+    assert !f.window(620,60,true).complete
+}
+
+test "federation closes half-open windows and expires buckets through idle and wraparound" {
+    let f = new_federation(1,77)
+    for at in [359u64,360,599,600,659,660] { f.credit(at,"1") }
+    assert f.window(660,60,true).credited_micro == "2"
+    assert f.window(660,300,true).credited_micro == "4"
+    assert f.window(655,355,true).credited_micro == "4"
+    assert f.window(665,60,true).credited_micro == "2"
+    assert f.window(720,60,true).credited_micro == "1"
+    assert f.window(725,60,true).credited_micro == "0"
+    assert f.window(1020,300,true).accepted == 0
+    f.credit(1025,"19")
+    f.credit(660,"500")
+    assert f.window(1030,60,true).credited_micro == "19"
+    assert !f.window(1030,60,false).complete
+}
+
+test "federation freezes samples, fences startup, reports gaps and refuses stale pages" {
+    provide { std.sys.Host,Native } {
+        let hub = create_hub(1,999)
+        defer close_hub(move hub)
+        let cfg = Config { federation_site_id: "us-01", network: "regtest", auth: "private-test" }
+        let uri = "/api/v1/federation"
+        assert route(Config {},hub,1,uri,600,0,0).code == 404
+        assert route(cfg,hub,1,uri,600,0,0).code == 503
+        assert route(cfg,hub,1,"/api/v1/federation?range=1h",600,0,0).code == 400
+        let f = new_federation(600,88)
+        f.publish(cfg,hub,605)
+        assert federation_response(cfg,hub,605).code == 503
+        f.credit(602,"1")
+        f.publish(cfg,hub,606)
+        let page = route(cfg,hub,1,uri,606,0,0)
+        assert page.code == 200 && !page.body.contains("private-test")
+        let data = std.json.decode<FederationSnapshot>(page.body)?
+        assert data.schema_version == 1 && data.scope == "local-solo" && data.site_id == "us-01"
+        assert data.boot_id == "0000000000000058" && data.network == "regtest"
+        assert data.sample_end == 605 && data.observed_at == 606 && data.started_at == 600
+        assert data.stats_ok && !data.online && data.prevhash == "" && data.job_height == 0
+        assert data.windows.len() == 2 && data.windows[0].seconds == 60 && data.windows[1].seconds == 305
+        assert data.windows[0].credited_micro == "1" && !data.windows[0].complete && !data.windows[1].complete
+        f.credit(603,"9")
+        f.publish(cfg,hub,610)
+        assert federation_response(cfg,hub,610).body == page.body
+        assert federation_response(cfg,hub,605).code == 503
+        assert federation_response(cfg,hub,621).code == 503
+        f.publish(cfg,hub,611)
+        let updated = std.json.decode<FederationSnapshot>(federation_response(cfg,hub,611).body)?
+        assert updated.sample_end == 610 && updated.windows[0].credited_micro == "10"
+        f.publish(cfg,hub,666)
+        let warmed = std.json.decode<FederationSnapshot>(federation_response(cfg,hub,666).body)?
+        assert warmed.windows[0].complete && !warmed.windows[1].complete
+        hub.missed.store(1,.Release)
+        f.publish(cfg,hub,961)
+        let missed = std.json.decode<FederationSnapshot>(federation_response(cfg,hub,961).body)?
+        assert !missed.stats_ok && !missed.windows[0].complete && !missed.windows[1].complete
+    }
+}
+
+test "only a configured score reader receives cross-site identities" {
+    provide { std.sys.Host,Native } {
+        let hub = create_hub(1,333)
+        defer close_hub(move hub)
+        let cfg = Config { federation_site_id: "east" }
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let header = "Authorization: Bearer $token\r\n"
+        let get = "GET /api/v1/federation/scores HTTP/1.1\r\nHost: local\r\n"
+        assert federation_scores(cfg,hub,"$get$header\r\n").code == 404
+        cfg.federation_score_token = token.clone()
+        for bad in ["", "$header$header", "Authorization: Basic $token\r\n",
+                    "Authorization: Bearer ${token}0\r\n", "X-Authorization: Bearer $token\r\n",
+                    header.replace("f","0")] {
+            assert federation_scores(cfg,hub,"$get$bad\r\n").code == 404
+        }
+        assert federation_scores(cfg,hub,"$get$header\r\n").code == 503
+        hub.local_ok.store(true,.Release)
+        let digest = "0000000000000000000000005e7225bfc4d6446cb7051913f5d02763914d47f3"
+        hub.high_scores.with { mut board => board.offer("testPayout",digest,5.0e19,"Device/private",812) }
+        let reply = federation_scores(cfg,hub,"$get$header\r\n")
+        assert reply.code == 200 && !reply.body.contains("testPayout") && !reply.body.contains("private")
+        let result = std.json.decode<RegionalScores>(reply.body)?
+        assert result.rows.len() == 1 && result.rows[0].identity.len() == 64
+        assert result.rows[0].digest == digest && result.rows[0].difficulty_micro == "50000000000000000000000000"
+        let public = route(cfg,hub,1,"/api/v1/high-scores",812,0,0)
+        assert !public.body.contains(digest) && !public.body.contains(result.rows[0].identity)
+    }
+}

@@ -57,6 +57,7 @@ fn route(cfg: Config, hub: Hub, token: u64, uri: str, now: u64, ns: u64, uptime:
     if cfg.diagnostics && path == "/api/v1/diagnostics" {
         return Response { body: std.json.encode(diagnostics(cfg,hub,now)) }
     }
+    if path == "/api/v1/federation" { return federation_response(cfg,hub,now) }
     if path == "/api/v1/pool" { return Response { body: std.json.encode(pool_view(cfg,hub,now,uptime)) } }
     if path == "/api/v1/network" { return Response { body: network_view(hub,ns) } }
     if path == "/api/v1/high-scores" {
@@ -102,7 +103,8 @@ struct HttpClient { io: Socket, started: u64, pending: bool = false, replied: bo
 priv fn respond(mut p: HttpClient, cfg: Config, hub: Hub, request: str,
         now: u64, ns: u64, uptime: u64) needs { Native } {
     let reply = if (try request_target(request)) is .Ok(uri) {
-        route(cfg, hub, p.io.token, uri, now, ns, uptime)
+        if uri == "/api/v1/federation/scores" { federation_scores(cfg,hub,request) }
+        else { route(cfg, hub, p.io.token, uri, now, ns, uptime) }
     } else { Response { code: 400, body: "{}" } }
     if reply.deferred { p.pending = true; return }
     respond_now(mut p,reply)

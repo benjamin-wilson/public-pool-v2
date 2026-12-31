@@ -103,6 +103,15 @@ pointer or scroll for a subtle change in perspective. **Background motion**
 in the footer remembers your preference. The animation stops in a hidden
 tab and stays still when your device requests reduced motion.
 
+## Combine independent solo sites
+
+The optional [regional reader](docs/federation.md) serves one headline
+hashrate and a separate color for each site's line on the same chart.
+Workers, blocks and high scores identify the region. Miners choose where to
+look up their address. The operator maintains a reviewed list of HTTPS
+origins and can advertise a second V1 endpoint for firmware failover.
+A single site runs without the reader or any Node.js dependency.
+
 ## Host the dashboard on Cloudflare Pages
 
 Connect the GitHub repository to **Pages** with the `main` production

@@ -25,6 +25,10 @@ static void init_key(void) {
     has_key = CRYPTO_THREAD_init_local(&digest_key, free_context);
 }
 
+int32_t pp_constant_equal(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
+    return alen == blen && alen > 0 && CRYPTO_memcmp(a, b, alen) == 0;
+}
+
 int32_t pp_sha256d(const uint8_t *src, size_t len, uint8_t *out, size_t size) {
     uint8_t once[SHA256_DIGEST_LENGTH];
     if (size != sizeof once || !CRYPTO_THREAD_run_once(&digest_once, init_key) || !has_key) return 0;
