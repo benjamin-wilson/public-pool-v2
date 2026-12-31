@@ -6,9 +6,9 @@
     <meta name="theme-color" content="#101d2c" />
     <title>Public Pool · Solo mining</title>
     <link rel="icon" href="/logo.svg" />
-    <link rel="stylesheet" href="/style.css?v=9a989068" />
+    <link rel="stylesheet" href="/style.css?v=3d661da3" />
     <!-- operator script -->
-    <script defer src="/app.js?v=4560fd98"></script>
+    <script defer src="/app.js?v=24528343"></script>
     <script defer src="/particles.js?v=8ef3a534"></script>
   </head>
   <body>
@@ -130,6 +130,13 @@
                   <svg aria-hidden="true"><use href="#i-copy" /></svg>
                 </button>
               </div>
+              <div class="connection-line" id="backup-line" hidden>
+                <span>V1 backup</span>
+                <code id="backup-url"></code>
+                <button class="copy-icon" data-copy="backup-url" aria-label="Copy backup pool URL" title="Copy backup pool URL">
+                  <svg aria-hidden="true"><use href="#i-copy" /></svg>
+                </button>
+              </div>
               <div class="connection-line" id="tls-line" hidden>
                 <span>V1 + TLS</span>
                 <code id="tls-url"></code>
@@ -183,6 +190,11 @@
                   My Miners <svg aria-hidden="true"><use href="#i-arrow" /></svg>
                 </button>
               </div>
+              <div class="region-picker" id="region-picker" hidden>
+                <label for="region-choice">Search in</label>
+                <select id="region-choice" aria-describedby="region-privacy"></select>
+                <small id="region-privacy">Shares your address with the selected regions.</small>
+              </div>
             </form>
           </div>
         </section>
@@ -195,38 +207,46 @@
           >
         </p>
         <div id="dashboard">
+          <p class="region-status" id="region-status" role="status" hidden></p>
           <section class="panel totals" aria-label="Live statistics" aria-describedby="stats-scope">
             <div>
               <h2>
                 <svg class="blue" aria-hidden="true"><use href="#i-chip" /></svg>Active workers
               </h2>
               <strong id="workers">—</strong>
+              <small class="pool-only">Credited in last 5m</small>
             </div>
             <div>
               <h2>
                 <svg class="amber" aria-hidden="true"><use href="#i-star" /></svg>Best difficulty
               </h2>
               <strong id="best">—</strong>
+              <small class="pool-only">Includes past runs</small>
             </div>
             <div>
               <h2>
                 <svg class="green" aria-hidden="true"><use href="#i-good" /></svg>Accepted shares
               </h2>
               <strong id="accepted">—</strong>
+              <small class="pool-only" id="run-note">Since restart</small>
             </div>
-            <div>
+            <div class="pool-only">
               <h2>
-                <svg class="red" aria-hidden="true"><use href="#i-bad" /></svg>Rejected shares
+                <svg class="violet" aria-hidden="true"><use href="#i-pulse" /></svg>
+                <span id="work-label">Work since block</span>
               </h2>
-              <strong id="rejected">—</strong>
+              <strong id="round-work">—</strong>
+              <button type="button" id="work-note" class="metric-note" aria-controls="metric-detail" aria-expanded="false" disabled>Credited difficulty</button>
             </div>
-            <div>
+            <div class="pool-only">
               <h2>
-                <svg class="violet" aria-hidden="true"><use href="#i-time" /></svg>Stale shares
+                <svg class="blue" aria-hidden="true"><use href="#i-time" /></svg>Avg. block interval
               </h2>
-              <strong id="stale">—</strong>
+              <strong id="block-interval">—</strong>
+              <button type="button" id="interval-note" class="metric-note" aria-controls="metric-detail" aria-expanded="false" disabled>1h average hashrate</button>
             </div>
           </section>
+          <p id="metric-detail" class="caption" hidden></p>
           <p id="stats-scope" class="caption"></p>
           <div class="grid">
             <section class="panel chart">
@@ -248,6 +268,7 @@
                   <button aria-pressed="false">1y</button>
                 </div>
               </div>
+              <div id="region-legend" class="region-legend" role="group" aria-label="Visible regions" hidden></div>
               <div id="plot">
                 <canvas
                   aria-label="Historical hashrate over time"
@@ -343,7 +364,6 @@
                     <th>Difficulty</th>
                     <th>Best</th>
                     <th>Accepted</th>
-                    <th>Rejected</th>
                     <th>Last share</th>
                     <th>Uptime</th>
                   </tr>
@@ -444,6 +464,11 @@
       <div id="plain">
         <label for="endpoint">Pool URL</label>
         <div class="copy"><input id="endpoint" readonly /><button data-copy="endpoint">Copy</button></div>
+      </div>
+      <div id="backup-option" hidden>
+        <label for="backup-endpoint">V1 backup pool URL</label>
+        <div class="copy"><input id="backup-endpoint" readonly /><button data-copy="backup-endpoint">Copy</button></div>
+        <p>If your miner supports a backup pool, enter this as pool 2 with the same username.</p>
       </div>
       <div id="secure" hidden>
         <label for="tls">TLS URL</label>

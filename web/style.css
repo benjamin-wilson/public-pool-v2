@@ -508,9 +508,46 @@ input::placeholder {
 }
 .totals {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   margin-top: 18px;
   padding: 21px 0;
+}
+#dashboard:not(.pool-view) .pool-only { display: none; }
+.totals :is(small, .metric-note) {
+  display: block;
+  padding: 0;
+  text-align: left;
+  font-weight: 400;
+  opacity: 1;
+  color: var(--sub);
+  font-size: 12px;
+  line-height: 1.4;
+  margin-top: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.totals .metric-note:enabled {
+  text-decoration: underline dotted #738aa7 1px;
+  text-underline-offset: 3px;
+}
+.totals .metric-note[aria-expanded='true'] { color: var(--blue); }
+@media (min-width: 761px) {
+  .pool-view .totals { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .pool-view .totals > div { padding-inline: clamp(10px, 1.7vw, 24px); }
+}
+@media (min-width: 761px) and (max-width: 990px) {
+  .pool-view .totals > div { padding-inline: 9px; }
+  .pool-view .totals h2 { gap: 4px; font-size: 12px; }
+  .pool-view .totals strong { font-size: 22px; }
+  .pool-view .totals :is(small, .metric-note) { font-size: 11px; }
+}
+@media (max-width: 760px) {
+  .pool-view .totals > div:first-child {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+  }
+  .pool-view .totals > div:first-child strong { grid-column: 2; grid-row: 1 / 3; }
+  .pool-view .totals :is(small, .metric-note) { font-size: 11px; }
 }
 .totals > div {
   padding-inline: clamp(14px, 2.1vw, 28px);
@@ -1802,4 +1839,95 @@ dialog .note {
   .chain {
     width: 76px;
   }
+}
+
+/* Regional solo dashboard. Stay invisible on a standalone pool. */
+.region-status {
+  font-size: 13px;
+  margin: 14px 2px -4px;
+  color: var(--sub);
+}
+.region-status::before {
+  content: '';
+  display: inline-block;
+  height: 7px;
+  width: 7px;
+  margin: 0 8px 1px 1px;
+  border-radius: 50%;
+  background: var(--green);
+}
+.region-status.partial { color: var(--amber); }
+.region-status.partial::before { background: currentColor; }
+.region-picker, .region-legend, .region-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 10px;
+}
+.region-picker {
+  margin: 10px 0 0;
+  font-size: 13px;
+}
+.region-picker select {
+  font: inherit;
+  background: var(--panel);
+  color: var(--ink);
+  padding: 7px 12px;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+}
+#lookup .region-picker label { margin: 0; color: var(--sub); }
+.region-picker small { color: var(--sub); line-height: 1.4; font-size: 12px; }
+.region-tag {
+  padding: 1px 6px;
+  color: var(--blue);
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid #80c4ff42;
+  border-radius: 5px;
+  overflow-wrap: anywhere;
+}
+.region-legend { margin-top: 13px; }
+.region-button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 4px 9px;
+  gap: 7px;
+  color: var(--text);
+  font-size: 12px;
+  background: var(--deep);
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  font-variant-numeric: tabular-nums;
+}
+/* A canvas blur can update a value mid-click. Keep the button as the hit target. */
+.region-button > * { pointer-events: none; }
+.region-button[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--trace) 6%, var(--deep));
+  border-color: color-mix(in srgb, var(--trace) 29%, var(--deep));
+}
+.region-button:hover:enabled { border-color: var(--trace); }
+.region-button::before {
+  content: '';
+  width: 14px;
+  height: 9px;
+  border-top: 2px solid var(--trace);
+  border-radius: 1px;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--trace) 36%, transparent), transparent);
+}
+.region-button[aria-pressed='false'] { opacity: 0.65; }
+.region-button[aria-pressed='false']::before { height: 0; border-color: var(--sub); }
+.region-button[aria-pressed='false'] span { text-decoration: line-through; }
+.region-button:disabled { opacity: 1; cursor: default; }
+.region-button strong { color: var(--trace); font-weight: 600; }
+.region-legend:not([hidden]) + #plot {
+  margin-top: 12px;
+  height: clamp(164px, 18vw, 186px);
+}
+#interval.multiple::before { content: none; }
+@media (max-width: 535px) {
+  .region-legend { gap: 6px; }
+  .region-button { font-size: 11px; padding: 5px 7px; gap: 5px; }
+  .region-item { justify-content: flex-end; }
 }
