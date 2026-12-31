@@ -54,6 +54,7 @@ int32_t pp_sha256d(const uint8_t *src, size_t len, uint8_t *out, size_t size) {
 #include <curl/curl.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <openssl/err.h>
 
 #ifdef _WIN32
@@ -455,13 +456,18 @@ static int no_prompt(char *buf, int size, int writing, void *arg) {
     return -1;
 }
 
-// Use memory BIOs to let Blood own polling and partial socket writes on
-// every OS, including Windows where a socket is not a POSIX int.
-uint64_t pp_tls_context(const uint8_t *chain, size_t cn, const uint8_t *key, size_t kn) {
+// Workers create sessions from the active context while one task replaces it.
+// Each SSL holds its own reference, so established miners keep the old one.
+struct tls_store {
+    CRYPTO_RWLOCK *lock;
+    SSL_CTX *active;
+    char *cert, *key;
+};
+
+static SSL_CTX *load_tls(const char *cert, const char *pem) {
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (ctx) SSL_CTX_set_default_passwd_cb(ctx, no_prompt);
-    char *cert = as_string(chain, cn), *pem = as_string(key, kn);
-    if (!ctx || !cert || !pem || !SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) ||
+    if (!ctx || !SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) ||
         SSL_CTX_use_certificate_chain_file(ctx, cert) != 1 ||
         SSL_CTX_use_PrivateKey_file(ctx, pem, SSL_FILETYPE_PEM) != 1 ||
         SSL_CTX_check_private_key(ctx) != 1) {
@@ -472,16 +478,99 @@ uint64_t pp_tls_context(const uint8_t *chain, size_t cn, const uint8_t *key, siz
         SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
         SSL_CTX_set_max_cert_list(ctx, 16384);
     }
-    free(cert);
-    free(pem);
-    return (uintptr_t)ctx;
+    return ctx;
 }
 
-void pp_tls_release(uint64_t ptr) { SSL_CTX_free((void *)(uintptr_t)ptr); }
+// The leaf fixes the public key, and loading already checked the private key.
+static int same_chain(SSL_CTX *a, SSL_CTX *b) {
+    STACK_OF(X509) *left = NULL, *right = NULL;
+    if (X509_cmp(SSL_CTX_get0_certificate(a), SSL_CTX_get0_certificate(b))) return 0;
+    SSL_CTX_get0_chain_certs(a, &left);
+    SSL_CTX_get0_chain_certs(b, &right);
+    int n = sk_X509_num(left);
+    if (n != sk_X509_num(right)) return 0;
+    for (int i = 0; i < n; i++)
+        if (X509_cmp(sk_X509_value(left, i), sk_X509_value(right, i))) return 0;
+    return 1;
+}
 
-uint64_t pp_tls_new(uint64_t ctx) {
-    if (!ctx) return 0;
-    SSL *ssl = SSL_new((void *)(uintptr_t)ctx);
+// A file cut between PEM records can parse successfully and match the key.
+// Check adjacent issuers and retain a known intermediate if the new file
+// ends just before it. Sending a self-signed root remains optional.
+static int intact_chain(SSL_CTX *active, SSL_CTX *next) {
+    STACK_OF(X509) *old = NULL, *chain = NULL;
+    if (!SSL_CTX_get0_chain_certs(active, &old) || !SSL_CTX_get0_chain_certs(next, &chain))
+        return 0;
+    X509 *last = SSL_CTX_get0_certificate(next);
+    for (int i = 0; i < sk_X509_num(chain); i++) {
+        X509 *issuer = sk_X509_value(chain, i);
+        if (X509_check_issued(issuer, last) != X509_V_OK) return 0;
+        last = issuer;
+    }
+    if (X509_self_signed(last, 0) == 1) return 1;
+    for (int i = 0; i < sk_X509_num(old); i++) {
+        X509 *issuer = sk_X509_value(old, i);
+        if (X509_self_signed(issuer, 0) != 1 && X509_check_issued(issuer, last) == X509_V_OK)
+            return 0;
+    }
+    return 1;
+}
+
+void pp_tls_release(uint64_t ptr) {
+    struct tls_store *store = (void *)(uintptr_t)ptr;
+    if (!store) return;
+    SSL_CTX_free(store->active);
+    CRYPTO_THREAD_lock_free(store->lock);
+    free(store->cert);
+    free(store->key);
+    free(store);
+}
+
+uint64_t pp_tls_context(const uint8_t *chain, size_t cn, const uint8_t *key, size_t kn) {
+    struct tls_store *store = calloc(1, sizeof *store);
+    if (!store) return 0;
+    store->lock = CRYPTO_THREAD_lock_new();
+    store->cert = as_string(chain, cn);
+    store->key = as_string(key, kn);
+    if (store->lock && store->cert && store->key) store->active = load_tls(store->cert, store->key);
+    if (!store->active) {
+        pp_tls_release((uintptr_t)store);
+        return 0;
+    }
+    return (uintptr_t)store;
+}
+
+// Returns 1 after a swap, 0 when unchanged and -1 when the files are not a
+// usable pair. A renewal may be half copied, so failure keeps the active
+// context. Call from one task only, the sole writer of store->active.
+int32_t pp_tls_reload(uint64_t ptr) {
+    struct tls_store *store = (void *)(uintptr_t)ptr;
+    if (!store) return -1;
+    SSL_CTX *next = load_tls(store->cert, store->key);
+    ERR_clear_error();
+    if (!next) return -1;
+    if (same_chain(store->active, next)) {
+        SSL_CTX_free(next);
+        return 0;
+    }
+    if (!intact_chain(store->active, next) || !CRYPTO_THREAD_write_lock(store->lock)) {
+        SSL_CTX_free(next);
+        return -1;
+    }
+    SSL_CTX *old = store->active;
+    store->active = next;
+    CRYPTO_THREAD_unlock(store->lock);
+    SSL_CTX_free(old);
+    return 1;
+}
+
+// Use memory BIOs to let Blood own polling and partial socket writes on
+// every OS, including Windows where a socket is not a POSIX int.
+uint64_t pp_tls_new(uint64_t ptr) {
+    struct tls_store *store = (void *)(uintptr_t)ptr;
+    if (!store || !CRYPTO_THREAD_read_lock(store->lock)) return 0;
+    SSL *ssl = SSL_new(store->active);
+    CRYPTO_THREAD_unlock(store->lock);
     BIO *in = BIO_new(BIO_s_mem()), *out = BIO_new(BIO_s_mem());
     if (!ssl || !in || !out) {
         BIO_free(in); BIO_free(out); SSL_free(ssl);

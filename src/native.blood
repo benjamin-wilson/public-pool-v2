@@ -8,6 +8,7 @@ shareable extern service Native {
     fn sv2_header(state: u64, src: [u8]) -> u64 = "pp_sv2_header"
     fn sv2_record(state: u64, seal: i32, src: [u8], mut dst: [u8]) -> i32 = "pp_sv2_record"
     fn tls_context(chain: [u8], key: [u8]) -> u64 = "pp_tls_context"
+    fn tls_reload(ctx: u64) -> i32 = "pp_tls_reload"
     fn tls_release(ctx: u64) = "pp_tls_release"
     fn tls_new(ctx: u64) -> u64 = "pp_tls_new"
     fn tls_free(session: u64) = "pp_tls_free"

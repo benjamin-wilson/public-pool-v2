@@ -25,7 +25,9 @@ fn run(cfg: Config, authority: u64) -> u8 needs { Native, std.sys.Fs, std.sys.St
     }
     let poll_lane = cfg.workers + 8 + (if cfg.server { 1 } else { 0 })
     let ipc_lane = poll_lane + (if cfg.longpoll_enabled { 1 } else { 0 })
-    let n = ipc_lane + (if cfg.ipc == "" { 0 } else { 1 }) + (if cfg.zmq == "" { 0 } else { 1 })
+    let tls_lane = ipc_lane + (if cfg.ipc == "" { 0 } else { 1 })
+    let reload_tls = cfg.tls_listen != "" && cfg.tls_reload_seconds != 0
+    let n = tls_lane + (if reload_tls { 1 } else { 0 }) + (if cfg.zmq == "" { 0 } else { 1 })
     std.sys.Stdio.eprintln("Public Pool $VERSION stratum=${cfg.listen} workers=${cfg.workers} tasks=$n threads=${std.tasks.Tasks.width()}")
     if std.tasks.Tasks.width() < n {
         std.sys.Stdio.eprintln("Increase BLOOD_THREADS to at least $n for these listeners")
@@ -59,6 +61,7 @@ fn run(cfg: Config, authority: u64) -> u8 needs { Native, std.sys.Fs, std.sys.St
         else if cfg.server && i == cfg.workers+8 { replicate(cfg, hub) }
         else if cfg.longpoll_enabled && i == poll_lane { longpoll(cfg, hub) }
         else if cfg.ipc != "" && i == ipc_lane { mining_ipc(cfg,hub) }
+        else if reload_tls && i == tls_lane { tls_reloader(cfg, ctx) }
         else { notifier(cfg, hub) }
         0u8
     }
