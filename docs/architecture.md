@@ -173,7 +173,7 @@ access to earlier worker-view history at the migration boundary.
 ## Build and runtime constraints
 
 [Blood](https://github.com/anomalyco/blood) is pre-alpha. The package pins
-0.0.25, the TOML dependency and the release compiler hashes. Do not mix
+0.0.28, the TOML dependency and the release compiler hashes. Do not mix
 compiler and standard library versions. Generate `src/web/assets.blood`
 with `python3 scripts/embed.py` before invoking Blood directly. The Makefile
 does this automatically. Check, test and compile separately. Native linking,

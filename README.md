@@ -8,7 +8,7 @@ By default the entire coinbase reward, including transaction fees, goes to that 
 There is no wallet in the pool, account balance, shared reward calculation or payout daemon.
 
 **Development build.** The server has not been independently audited.
-Blood 0.0.25 is pre-alpha.
+Blood 0.0.28 is pre-alpha.
 Test your configuration on regtest before entrusting real work to it.
 
 | | Standalone | Server |

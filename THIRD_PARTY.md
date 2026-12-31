@@ -4,7 +4,7 @@ The native packages include the notices below for the components they bundle.
 The Docker image uses distribution packages. See their copyright notices under
 `/usr/share/doc` in the image.
 
-- [Blood 0.0.25 and its TOML module](https://github.com/anomalyco/blood/tree/v0.0.25)
+- [Blood 0.0.28 and its TOML module](https://github.com/anomalyco/blood/tree/v0.0.28)
   include MIT-licensed code, Unicode data and third-party components. The
   compiler distribution supplies the notices in `licenses/blood/`.
 - macOS and Windows builds link [OpenSSL 3.5.10](https://github.com/openssl/openssl/tree/openssl-3.5.10)
