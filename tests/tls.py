@@ -36,7 +36,7 @@ def create_chain(root):
                 '-set_serial',str(serial),'-out',name+'.pem','-days','1','-extfile','extensions.cnf')
 
     issue('issuer','root',1,'Regtest Issuer',ca+',pathlen:0\n'+sign)
-    for serial,name in enumerate(['first','renewed'],2):
+    for serial,name in enumerate(['first','renewed','hot'],2):
         issue(name,'issuer',serial,'localhost',
               'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n'
               'extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost')
@@ -55,6 +55,13 @@ def expect_untrusted(port, hostname, ca=None):
                 raise AssertionError('client accepted an invalid certificate chain or name')
         except ssl.SSLCertVerificationError:
             pass
+
+
+def presented(port, ca):
+    ctx = ssl.create_default_context(cafile=ca)
+    with socket.create_connection(('127.0.0.1',port),timeout=3) as sock:
+        with ctx.wrap_socket(sock,server_hostname='localhost') as conn:
+            return conn.getpeercert(True)
 
 
 class TLSMiner(Miner):
@@ -157,6 +164,7 @@ listen="127.0.0.1:{port}"
 tls_listen="127.0.0.1:{secure}"
 certificate={json.dumps(str(cert))}
 private_key={json.dumps(str(key))}
+tls_reload_seconds=1
 [web]
 listen="127.0.0.1:{api}"
 [storage]
@@ -192,6 +200,22 @@ path={json.dumps(str(root/'tls.sqlite3'))}
                 print('PASS',version.name,'fragmented handshake, final submit and clean TLS shutdown')
             result=web(api,'/api/v1/pool')
             assert result['accepted']==len(versions) and result['rejected']==0
+
+            # Renew in two steps while a miner stays connected.
+            first,hot = [ssl.PEM_cert_to_DER_cert((root/name).read_text()) for name in ('first.pem','hot.pem')]
+            log = root/'pool.log'
+            with Miner(secure,base58(46)+'.held',ca) as held:
+                job=held.start()
+                (root/'hot.chain').replace(cert)
+                eventually(lambda:'Keeping the active TLS certificate' in log.read_text())
+                assert presented(secure,ca)==first
+                (root/'hot.key').replace(key)
+                eventually(lambda:'Reloaded TLS certificate' in log.read_text())
+                assert presented(secure,ca)==hot
+                proof,digest=held.solve(job)
+                assert held.request('submit',proof)['result'] is True
+                eventually(lambda:node('getbestblockhash')==digest,5)
+            print('PASS live renewal keeps the old pair until both files match and preserves the connected miner')
 
         # Model a partial renewal, then install the matching key and restart.
         (root/'renewed.chain').replace(cert)

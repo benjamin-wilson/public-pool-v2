@@ -39,6 +39,7 @@ request so Core can rotate it during restarts.
 | `stratum.binary_upstream` | Empty by default. Optional [binary forwarding](#binary-forwarding) in server mode |
 | `stratum.tls_listen` | Off unless configured, requires both key settings below |
 | `stratum.certificate`, `stratum.private_key` | PEM chain and matching unencrypted PEM private key |
+| `stratum.tls_reload_seconds` | 60, range 0–86,400. Interval between checks for renewed TLS files. Use 0 to disable |
 | `stratum.sv2_listen` | Optional numeric IP and TCP port for [native SV2](sv2.md) on macOS and Linux |
 | `stratum.sv2_authority_key` | Path to the private authority file, required with the SV2 listener |
 | `stratum.sv2_max_channels` | Pool-wide total of Standard and Extended Channels, defaults to `max_connections`. Range 1–1,000,000 with a per-socket cap of 32 |
@@ -117,9 +118,16 @@ private_key = "/etc/public-pool/tls/privkey.pem"
 The server requires TLS 1.2 or newer. Use a certificate for the pool hostname,
 with the leaf first and required intermediates after it. Give only the service
 account access to the private key. Check that clients actually verify the
-certificate. Run `check-config` after key rotation and restart to reload.
-This command checks file loading and key matching. It cannot check what a
-particular client trusts.
+certificate. `check-config` checks file loading and key matching. It cannot
+check what a particular client trusts.
+
+The pool checks both files every `stratum.tls_reload_seconds` and loads a
+renewed pair without a restart. New connections receive the new certificate.
+Connected miners keep their session. If the files are missing, incomplete or
+do not match, the pool logs a warning, keeps the active certificate and tries
+again at the next check. Have the renewal service write each new file beside
+the old one with the right owner and mode, then rename it over the configured
+path. Changing the paths themselves still requires a restart.
 
 ### Binary forwarding
 
@@ -260,6 +268,9 @@ docker compose -f compose.yaml -f compose.server.yaml ps
 - For encrypted mining append `-f compose.tls.yaml` after the selected files,
   including `-f compose.yaml`. Set `POOL_TLS_DIRECTORY` to an absolute directory
   containing just `fullchain.pem` and `privkey.pem` readable by the service.
+  Replace the files in that directory to renew them. Copy the real files, since
+  symlinks to a path outside the directory do not resolve in the container.
+  `POOL_STRATUM_TLS_RELOAD_SECONDS` overrides the 60 second check.
   Set `POOL_TLS_BIND` and `POOL_TLS_PORT` to override `127.0.0.1` and `3334`.
   TLS binding is independent of plaintext binding.
 - For Core mining IPC on a Linux host, append `-f compose.ipc.yaml` and set

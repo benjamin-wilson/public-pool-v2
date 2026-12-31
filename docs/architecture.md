@@ -195,7 +195,8 @@ ownership checks and cross-target runtime behavior need distinct tests.
   sets a default `BLOOD_THREADS` width of 144 before Blood initializes. This is
   a capacity, separate from configured socket workers. A smaller explicit
   value must cover the workers plus nine service tasks and one more for
-  each enabled feature among ZMQ, mining IPC and the server replicator.
+  each enabled feature among ZMQ, mining IPC, TLS certificate reload and the
+  server replicator.
   Startup checks the actual width.
 - Linux defaults account for CPU affinity and a visible cgroup v2 `cpu.max`
   quota. Override the worker count for nested quotas and shared machines.

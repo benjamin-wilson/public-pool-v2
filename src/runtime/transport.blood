@@ -112,6 +112,29 @@ fn acceptor(cfg: Config, hub: Hub) needs { Native, std.sys.Poll, std.sys.Net, st
     }
 }
 
+// Pick up a renewed certificate without a restart. A failed load keeps the
+// active one, so the certificate and key may be replaced one after the other.
+fn tls_reloader(cfg: Config, ctx: u64) needs { Native, std.sys.Stdio, std.sys.Clock } {
+    let waited = 0u64
+    let warned = false
+    while Native.stopping() == 0 {
+        sleep_ms(200)
+        waited += 200
+        if waited < cfg.tls_reload_seconds*1000 { continue }
+        waited = 0
+        let state = Native.tls_reload(ctx)
+        if state < 0 {
+            if !warned {
+                std.sys.Stdio.eprintln("Keeping the active TLS certificate. Check ${cfg.cert} and its matching unencrypted private key.")
+            }
+            warned = true
+            continue
+        }
+        if state > 0 { std.sys.Stdio.eprintln("Reloaded TLS certificate ${cfg.cert}") }
+        warned = false
+    }
+}
+
 struct Socket {
     raw: i32
     token: u64

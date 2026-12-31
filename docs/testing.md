@@ -99,7 +99,8 @@ python3 tests/blocks.py --transactions 2500
   the server's own close alert. TLS 1.3 runs when available to Python.
   The client trusts only a private test root, so the pool must send the
   intermediate. The test checks rejection of an unknown issuer, a wrong
-  hostname and a mismatched key. It rotates the leaf and key, restarts
+  hostname and a mismatched key. It renews the files under a running pool with
+  a miner connected, one at a time. It then rotates the leaf and key, restarts
   the pool, reconnects with the same root and verifies a tagged block.
   Unix archive checks repeat this with the extracted executable.
 - `tests/networks.py` starts a private node with six known headers and

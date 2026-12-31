@@ -4,6 +4,7 @@ services:
       POOL_STRATUM_TLS_LISTEN: "0.0.0.0:${POOL_TLS_PORT:-3334}"
       POOL_STRATUM_CERTIFICATE: /etc/public-pool/tls/fullchain.pem
       POOL_STRATUM_PRIVATE_KEY: /etc/public-pool/tls/privkey.pem
+      POOL_STRATUM_TLS_RELOAD_SECONDS:
     ports:
       - "${POOL_TLS_BIND:-127.0.0.1}:${POOL_TLS_PORT:-3334}:${POOL_TLS_PORT:-3334}"
     volumes:
