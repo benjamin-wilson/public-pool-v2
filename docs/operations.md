@@ -123,11 +123,16 @@ check what a particular client trusts.
 
 The pool checks both files every `stratum.tls_reload_seconds` and loads a
 renewed pair without a restart. New connections receive the new certificate.
-Connected miners keep their session. If the files are missing, incomplete or
-do not match, the pool logs a warning, keeps the active certificate and tries
-again at the next check. Have the renewal service write each new file beside
-the old one with the right owner and mode, then rename it over the configured
-path. Changing the paths themselves still requires a restart.
+Connected miners keep their session. If either file cannot be read, the
+key does not match, or the chain skips a known intermediate, the pool
+logs a warning, keeps the active certificate and tries again at the next
+check. A self-signed root can be omitted.
+
+Verify a new issuer's full chain with a client before rotation. The pool
+cannot detect a missing issuer it has never seen. Have the renewal service
+write each new file beside the old one with the right owner and mode, then
+rename it over the configured path. Changing the paths themselves still
+requires a restart.
 
 ### Binary forwarding
 

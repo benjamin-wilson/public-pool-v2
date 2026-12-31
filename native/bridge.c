@@ -54,6 +54,7 @@ int32_t pp_sha256d(const uint8_t *src, size_t len, uint8_t *out, size_t size) {
 #include <curl/curl.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <openssl/err.h>
 
 #ifdef _WIN32
@@ -493,6 +494,28 @@ static int same_chain(SSL_CTX *a, SSL_CTX *b) {
     return 1;
 }
 
+// A file cut between PEM records can parse successfully and match the key.
+// Check adjacent issuers and retain a known intermediate if the new file
+// ends just before it. Sending a self-signed root remains optional.
+static int intact_chain(SSL_CTX *active, SSL_CTX *next) {
+    STACK_OF(X509) *old = NULL, *chain = NULL;
+    if (!SSL_CTX_get0_chain_certs(active, &old) || !SSL_CTX_get0_chain_certs(next, &chain))
+        return 0;
+    X509 *last = SSL_CTX_get0_certificate(next);
+    for (int i = 0; i < sk_X509_num(chain); i++) {
+        X509 *issuer = sk_X509_value(chain, i);
+        if (X509_check_issued(issuer, last) != X509_V_OK) return 0;
+        last = issuer;
+    }
+    if (X509_self_signed(last, 0) == 1) return 1;
+    for (int i = 0; i < sk_X509_num(old); i++) {
+        X509 *issuer = sk_X509_value(old, i);
+        if (X509_self_signed(issuer, 0) != 1 && X509_check_issued(issuer, last) == X509_V_OK)
+            return 0;
+    }
+    return 1;
+}
+
 void pp_tls_release(uint64_t ptr) {
     struct tls_store *store = (void *)(uintptr_t)ptr;
     if (!store) return;
@@ -530,7 +553,7 @@ int32_t pp_tls_reload(uint64_t ptr) {
         SSL_CTX_free(next);
         return 0;
     }
-    if (!CRYPTO_THREAD_write_lock(store->lock)) {
+    if (!intact_chain(store->active, next) || !CRYPTO_THREAD_write_lock(store->lock)) {
         SSL_CTX_free(next);
         return -1;
     }

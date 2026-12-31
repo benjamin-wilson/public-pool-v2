@@ -206,11 +206,24 @@ path={json.dumps(str(root/'tls.sqlite3'))}
             log = root/'pool.log'
             with Miner(secure,base58(46)+'.held',ca) as held:
                 job=held.start()
+                chain=(root/'hot.chain').read_bytes()
+                (root/'hot.chain').write_bytes(chain+(root/'root.pem').read_bytes())
                 (root/'hot.chain').replace(cert)
                 eventually(lambda:'Keeping the active TLS certificate' in log.read_text())
                 assert presented(secure,ca)==first
                 (root/'hot.key').replace(key)
                 eventually(lambda:'Reloaded TLS certificate' in log.read_text())
+                assert presented(secure,ca)==hot
+
+                # A complete leaf and matching key can still be a partial chain.
+                (root/'hot.pem').replace(cert)
+                eventually(lambda:log.read_text().count('Keeping the active TLS certificate')==2)
+                assert presented(secure,ca)==hot
+
+                # Restore the intermediate without the optional root.
+                (root/'hot.chain').write_bytes(chain)
+                (root/'hot.chain').replace(cert)
+                eventually(lambda:log.read_text().count('Reloaded TLS certificate')==2)
                 assert presented(secure,ca)==hot
                 proof,digest=held.solve(job)
                 assert held.request('submit',proof)['result'] is True
